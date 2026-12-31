@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_available">发现新版本</string>
+    <string name="update_version">版本 %1$s 现已可供下载。</string>
+    <string name="update_later">稍后</string>
+    <string name="update_open">查看新版本</string>
+    <string name="invite_qr_title">服务器邀请</string>
+    <string name="invite_qr_failed">无法生成二维码，仍可分享邀请链接。</string>
+    <string name="invite_include_password">附上服务器密码</string>
+    <string name="invite_password_warning">任何拿到链接或二维码的人都能读取密码。</string>
+    <string name="invite_share_link">分享链接</string>
+    <string name="invite_qr_invalid">二维码无效或内容过长。</string>
+    <string name="invite_scan_prompt">扫描服务器邀请二维码</string>
+    <string name="invite_scan_qr">扫描二维码</string>
+    <string name="home_add_server">添加服务器</string>
+    <string name="audio_processing">麦克风音频处理</string>
+    <string name="audio_noise">降噪</string>
+    <string name="audio_noise_hint">减少背景噪声。</string>
+    <string name="audio_echo">回声消除</string>
+    <string name="audio_echo_hint">减少麦克风拾取的扬声器声音。</string>
+    <string name="audio_gain">自动增益控制</string>
+    <string name="audio_gain_hint">自动调节麦克风增益。</string>
+    <string name="audio_device_effects_hint">可用的音频处理功能取决于设备和当前音频输入输出方式。</string>
+    <string name="audio_effect_unavailable">此设备不支持该功能。</string>
+    <string name="channel_expand">展开子频道</string>
+    <string name="channel_collapse">收起子频道</string>
+    <string name="chat_unread">%1$d 条未读消息</string>
+    <string name="chat_bold">加粗</string>
+    <string name="chat_italic">斜体</string>
+    <string name="chat_underline">下划线</string>
+    <string name="chat_strike">删除线</string>
+    <string name="chat_format">文字格式</string>
+    <string name="home_monitor_on">监测中</string>
+    <string name="home_monitor_off">已关闭</string>
+    <string name="invite_resolve_failed">无法解析邀请。请检查链接是否正确或已过期。</string>
+    <string name="invite_import_failed">无法导入此邀请。</string>
+    <string name="server_name_fallback">服务器</string>
+    <string name="update_test_button">测试更新通知</string>
+    <string name="update_test_hint">仅在本机预览通知，不会检查或发布新版本。</string>
+    <string name="update_test_title">发现新版本（测试）</string>
+    <string name="update_test_no_download">本次仅测试通知，没有可下载的 APK。</string>
+    <string name="audio_bluetooth_modes_hint">选择「蓝牙耳机（通话）」会使用耳机麦克风。选择「蓝牙音频（立体声）」会使用手机麦克风或其他本地输入设备。传统蓝牙通话可能仅支持单声道。同时使用立体声和耳机麦克风需要兼容的硬件。</string>
+    <string name="audio_share_diagnostics">分享音频诊断信息</string>
+</resources>
