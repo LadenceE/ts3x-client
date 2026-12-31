@@ -1,4 +1,4 @@
-# Run with PowerShell 7 on Windows. Environment changes are local to this script.
+# Run with Windows PowerShell 5.1 or PowerShell 7 on Windows. Environment changes are local to this script.
 [CmdletBinding()]
 param(
     [ValidateSet('All','Test','Lint','Build','Sign')]
@@ -31,7 +31,8 @@ function New-TewiSignedApk {
     if (!(Test-Path -LiteralPath $SigningDirectory)) {
         New-Item -ItemType Directory -Path $SigningDirectory | Out-Null
         $bytes = [byte[]]::new(32)
-        [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+        $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $generator.GetBytes($bytes) } finally { $generator.Dispose() }
         $env:TEWI_APK_PASS = [Convert]::ToBase64String($bytes)
         $env:TEWI_APK_PASS | ConvertTo-SecureString -AsPlainText -Force |
             ConvertFrom-SecureString | Set-Content -LiteralPath $secret -Encoding ascii
@@ -56,7 +57,7 @@ function New-TewiSignedApk {
 }
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    if (!$IsWindows) { throw 'Run with PowerShell 7 on Windows.' }
+    if ($env:OS -ne 'Windows_NT') { throw 'Run with Windows PowerShell 5.1 or PowerShell 7 on Windows.' }
     $env:ANDROID_HOME = $Sdk
     $env:ANDROID_USER_HOME = Join-Path $Sdk '.android'
     $env:GRADLE_USER_HOME = $GradleCache
