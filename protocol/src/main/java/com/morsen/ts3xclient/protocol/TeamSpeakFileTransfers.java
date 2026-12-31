@@ -17,9 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Shared full-client file transport for TS3 and TS6 system files (cid=0).
- * TS6's optional S3 channel storage is a separate capability: it does not turn
- * an avatar/icon ftkey into an HTTP URL. No HTTP endpoints or keys are guessed.
+ * Full-client TCP transport for TS3 avatars and icons (cid=0).
  * A new instance belongs to one connection and must be closed on disconnect.
  */
 public final class TeamSpeakFileTransfers implements AutoCloseable {
@@ -66,7 +64,7 @@ public final class TeamSpeakFileTransfers implements AutoCloseable {
         if (!pending.compareAndSet(null, request)) throw new IOException("File transfer already pending");
         Map<String, String> params = new LinkedHashMap<>(arguments);
         params.put("clientftfid", Integer.toString(id));
-        // Proto 0 is supported by both generations. Proto 1 is not HTTP/S3.
+        // Use the TS3 TCP file transfer protocol.
         params.put("proto", "0");
         try {
             if (closed) throw new IOException("TeamSpeak file transfer session is closed");

@@ -15,7 +15,7 @@ public class InitPacketTransformation extends PacketTransformation {
         super(key, new byte[8]);
     }
 
-    // TS3/TS6 bootstrap uses protocol-defined public constants, not a session key.
+    // TS3 bootstrap uses protocol-defined public constants, not a session key.
     // New Bouncy Castle versions forbid reinitializing an EAX encryptor with the
     // same key/nonce. Bootstrap packets must retain the legacy wire format until
     // secure parameters arrive; only this non-secret phase uses a fresh cipher.

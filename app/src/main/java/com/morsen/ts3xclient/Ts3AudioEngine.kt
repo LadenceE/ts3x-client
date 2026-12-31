@@ -85,6 +85,11 @@ class Ts3AudioEngine(
     @Volatile
     private var inputMuted = false
 
+    // Owned by the foreground voice service, independently of RECORD_AUDIO
+    // and of the user's mute choice. Promotion may precede socket attachment.
+    @Volatile
+    private var captureAllowed = false
+
     @Volatile
     private var playbackMuted = false
 
@@ -304,18 +309,8 @@ class Ts3AudioEngine(
         lastError = null
         captureFailed = false
 
-        if (inputMode == AudioInputMode.ALWAYS_ON) {
-            alwaysOnRequested.set(true)
-            if (
-                ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED && !inputMuted
-            ) {
-                // A recording failure must leave playback attached for listen-only use.
-                startAlwaysOn()
-            }
-        }
-
-
+        // Recording failures leave playback attached for listen-only use.
+        resumeVoiceActivation()
         Unit
     }.onFailure {
         detach()
@@ -352,6 +347,36 @@ class Ts3AudioEngine(
             }
         }
     }
+
+    fun allowVoiceCapture(allowed: Boolean) {
+        // Revoke packet delivery immediately, even if AudioRecord is still starting.
+        captureAllowed = allowed
+        if (!allowed) {
+            stopCapture(keepAlwaysOnRequest = true)
+            outgoingPackets.clear()
+        }
+    }
+
+    @Synchronized
+    fun resumeAfterPromotion() {
+        if (captureAllowed && inputMode == AudioInputMode.ALWAYS_ON) {
+            alwaysOnRequested.set(true)
+            resumeVoiceActivation()
+        }
+    }
+
+    // Called under the engine lock on service promotion, attach, unmute and
+    // mode changes. PTT always requires a fresh explicit press.
+    private fun resumeVoiceActivation(): Result<Unit> {
+        if (!captureAllowed || !attached.get() || inputMuted || !alwaysOnRequested.get() ||
+            inputMode != AudioInputMode.ALWAYS_ON || !hasRecordPermission()) return Result.success(Unit)
+        return startAlwaysOn()
+    }
+
+    private fun hasRecordPermission(): Boolean = runCatching {
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
 
     @Synchronized
     fun startTransmit(): Result<Unit> = runCatching {
@@ -435,30 +460,15 @@ class Ts3AudioEngine(
         voiceActivationThreshold = normalized
         settings.setAudioInputSettings(mode, normalized)
 
-        if (mode == AudioInputMode.ALWAYS_ON) {
-            alwaysOnRequested.set(true)
-            if (
-                attached.get() && !inputMuted &&
-                ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                startAlwaysOn().getOrThrow()
-            }
-        } else {
-            alwaysOnRequested.set(false)
-        }
-        Unit
+        alwaysOnRequested.set(mode == AudioInputMode.ALWAYS_ON)
+        resumeVoiceActivation().getOrThrow()
     }
 
     private fun checkAudioCaptureAvailable() {
         check(attached.get()) { "Audio bridge is not attached" }
+        check(captureAllowed) { "Foreground microphone service is not ready" }
         check(!inputMuted) { "Microphone is muted" }
-        if (
-            ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            error("RECORD_AUDIO permission is not granted")
-        }
+        check(hasRecordPermission()) { "RECORD_AUDIO permission is not granted" }
     }
 
     private fun startCaptureThread(mode: AudioInputMode) {
@@ -479,7 +489,7 @@ class Ts3AudioEngine(
         captureActive.set(false)
         captureThread?.interrupt()
         // Keep the thread reference until its finally block has released AudioRecord.
-        // A camera stream must not open its recorder while this thread is still alive.
+        // Rapid PTT presses and route changes must not race two recorders.
         outgoingPackets.clear()
         if (wasSending) offerPacket(ByteArray(0))
         micLevel = 0f
@@ -505,21 +515,12 @@ class Ts3AudioEngine(
         outgoingPackets.clear()
         micLevel = 0f
 
-        if (
-            !muted && inputMode == AudioInputMode.ALWAYS_ON &&
-            alwaysOnRequested.get() && attached.get() &&
-            ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            startAlwaysOn()
-        }
-
-
+        if (!muted) resumeVoiceActivation()
     }
 
     /** Wait for the stopped capture thread to release the physical microphone. */
     @Synchronized
-    internal fun awaitMicrophoneRelease(): Boolean {
+    private fun awaitMicrophoneRelease(): Boolean {
         val thread = captureThread ?: return true
         if (thread.isAlive) {
             try { thread.join(750) } catch (_: InterruptedException) {
@@ -654,7 +655,7 @@ class Ts3AudioEngine(
 
                 "isReady" -> {
                     micReadyCalls.incrementAndGet()
-                    instance === microphoneProxy && attached.get() && !inputMuted &&
+                    instance === microphoneProxy && attached.get() && captureAllowed && !inputMuted &&
                         (transmitting.get() || outgoingPackets.isNotEmpty())
                 }
 
@@ -674,7 +675,7 @@ class Ts3AudioEngine(
 
                 "provide" -> synchronized(this) {
                     // A previous socket's timer may still wake after a fast reconnect.
-                    if (instance !== microphoneProxy || !attached.get() || inputMuted) ByteArray(0)
+                    if (instance !== microphoneProxy || !attached.get() || !captureAllowed || inputMuted) ByteArray(0)
                     else {
                         micProvideCalls.incrementAndGet()
                         val packet = outgoingPackets.poll() ?: ByteArray(0)
@@ -753,7 +754,7 @@ class Ts3AudioEngine(
 
     private fun captureLoop(mode: AudioInputMode) {
         try {
-            while (captureActive.get() && !Thread.currentThread().isInterrupted) {
+            while (captureAllowed && captureActive.get() && !Thread.currentThread().isInterrupted) {
                 val selectedRoute = route
                 // Some OEMs confirm the communication route only after recording
                 // begins. The capture loop discards mismatched Bluetooth input.
@@ -818,10 +819,12 @@ class Ts3AudioEngine(
             val encoded = ByteArray(MAX_OPUS_PACKET)
             val voiceGate = VoiceActivationGate()
             var voiceOpen = false
-            if (!captureActive.get() || selectedRoute != route || Thread.currentThread().isInterrupted) return
-            recorder.startRecording()
-            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord did not start" }
             val recording = recorder
+            check(hasRecordPermission()) { "RECORD_AUDIO permission is not granted" }
+            if (!captureAllowed || !captureActive.get() || selectedRoute != route ||
+                Thread.currentThread().isInterrupted) return
+            recording.startRecording()
+            check(recording.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord did not start" }
             val routingListener = AudioRouting.OnRoutingChangedListener { routing ->
                 logRoute("capture.routed", "type=${routing.routedDevice?.type} id=${routing.routedDevice?.id}")
             }
@@ -857,7 +860,7 @@ class Ts3AudioEngine(
                         )
                     }
 
-                    val activeVoice = shouldSend && !inputMuted
+                    val activeVoice = shouldSend && captureAllowed && !inputMuted
 
                     if (!activeVoice) {
                         transmitting.set(false)
@@ -875,7 +878,7 @@ class Ts3AudioEngine(
                     val bytes: Int = synchronized(encoder) {
                         encoder.encode(pcm, 0, FRAME_SAMPLES, encoded, 0, encoded.size)
                     }
-                    if (bytes > 0 && selectedRoute == route && captureActive.get() && !inputMuted) {
+                    if (bytes > 0 && selectedRoute == route && captureActive.get() && captureAllowed && !inputMuted) {
                         offerPacket(encoded.copyOf(bytes))
                     }
                 }

@@ -13,7 +13,6 @@ dependencies {
 tasks.test {
     // Integration tests are opt-in; they never contact public servers.
     systemProperty("ts3x.test.port", System.getProperty("ts3x.test.port", ""))
-    systemProperty("ts3x.test.generation", System.getProperty("ts3x.test.generation", ""))
     for (name in listOf("token", "servergroup", "channelgroup", "password")) {
         System.getProperty("ts3x.test.$name")?.let { systemProperty("ts3x.test.$name", it) }
     }

@@ -7,8 +7,6 @@ beforeSettings { settings ->
         'org/codehaus/groovy/groovy/3.0.21/groovy-3.0.21.jar': '5cf3730c0c2c15c293f7750dd7114ed27a671fc940165bbae0378a281f5b2d5e',
         'org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.pom': '5f47acac9808ce09227323c51fb0d2301b1a985bfb8fb8eefdfd3c0dd9825a0c',
         'org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.jar': '12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa',
-        'io/github/webrtc-sdk/android/150.7871.01/android-150.7871.01.pom': 'b740a6bec98f078892a70ee502404eb7b437feb0ef4a7fa74b4561ae25db553c',
-        'io/github/webrtc-sdk/android/150.7871.01/android-150.7871.01.aar': '0a1627b1a48c2bc17d9a40d62fc47bd45166f44a311e95917f147c402de379b0'
     ]
     if (!checksums.every { relative, hash ->
         def file = new File(root, relative)
@@ -22,7 +20,6 @@ beforeSettings { settings ->
         content {
             includeVersion('org.codehaus.groovy', 'groovy', '3.0.21')
             includeVersion('org.bouncycastle', 'bcprov-jdk18on', '1.87')
-            includeVersion('io.github.webrtc-sdk', 'android', '150.7871.01')
         }
     }
 }

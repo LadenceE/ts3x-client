@@ -8,7 +8,7 @@ import static org.junit.Assert.*;
 
 public class TeamSpeakClientLookupTest {
     @Test public void uidLookupHandlesAnEarlyNotificationAndIgnoresOtherClientIds() throws Exception {
-        String uid = Base64.getEncoder().encodeToString(new byte[32]);
+        String uid = Base64.getEncoder().encodeToString(new byte[20]);
         AtomicReference<TeamSpeakClientLookup> ref = new AtomicReference<>();
         try (TeamSpeakClientLookup lookup = new TeamSpeakClientLookup((command, args) -> {
             assertEquals("clientgetuidfromclid", command);

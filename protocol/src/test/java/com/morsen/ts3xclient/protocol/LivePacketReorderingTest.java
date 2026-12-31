@@ -18,7 +18,7 @@ public class LivePacketReorderingTest {
     private static final class DelayedSocket extends LocalTeamspeakClientSocket {
         volatile boolean armed;
         volatile boolean released;
-        int threshold;
+        final int threshold = 32;
         int maximumDistance;
         private NetworkPacket held;
         private boolean deliverHeld;
@@ -49,7 +49,6 @@ public class LivePacketReorderingTest {
         Assume.assumeFalse("Requires an explicitly configured local test server", port.isEmpty());
         InetSocketAddress address = new InetSocketAddress("127.0.0.1", Integer.parseInt(port));
         DelayedSocket receiver = new DelayedSocket();
-        receiver.threshold = "TS3".equals(System.getProperty("ts3x.test.generation")) ? 32 : 160;
         LocalTeamspeakClientSocket sender = new LocalTeamspeakClientSocket();
         Set<String> messages = ConcurrentHashMap.newKeySet();
         List<Throwable> errors = new CopyOnWriteArrayList<>();

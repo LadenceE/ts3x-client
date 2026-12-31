@@ -1,5 +1,6 @@
 package com.morsen.ts3xclient
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,9 +23,10 @@ internal class VoiceLogin : ViewModel() {
     var pending: Attempt? = null
         private set
 
-    fun start(profile: SavedServerProfile, backend: Ts3jBackend): Attempt {
+    fun start(context: Context, profile: SavedServerProfile, backend: Ts3jBackend): Attempt {
         check(pending == null)
         val valid = AtomicBoolean(true)
+        val generation = VoiceSession.begin(context)
         val result = viewModelScope.async(Dispatchers.IO) {
             LowFunctionMonitorWorker.awaitIdle()
             ensureActive()
@@ -34,6 +36,7 @@ internal class VoiceLogin : ViewModel() {
                 identityUid = profile.identityUid, login = valid
             )
         }
+        result.invokeOnCompletion { VoiceSession.settled(generation) }
         return Attempt(profile, backend, valid, result).also { pending = it }
     }
 

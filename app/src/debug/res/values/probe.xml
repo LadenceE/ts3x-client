@@ -1,0 +1,3 @@
+<resources>
+    <string name="probe_description" translatable="false">Debug · 模拟语音会话\n仅测试前台服务与通知，不联网、不录音。</string>
+</resources>

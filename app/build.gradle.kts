@@ -14,8 +14,8 @@ android {
         applicationId = "local.tewi.ts3voice"
         minSdk = 26
         targetSdk = 35
-        versionCode = 561
-        versionName = "0.12.0-tewi.1"
+        versionCode = 562
+        versionName = "0.12.0-tewi.2"
     }
 
     buildTypes {
@@ -65,7 +65,6 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.plasmoverse:concentus:1.0.0")
-    implementation("io.github.webrtc-sdk:android:150.7871.01")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

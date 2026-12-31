@@ -28,20 +28,19 @@ public class LiveServerCompatibilityTest {
         assertTrue(description, ready.getAsBoolean());
     }
 
-    @Test public void existingClientOperationsWorkAcrossServerGenerations() throws Exception {
+    @Test public void existingClientOperationsWorkOnTs3() throws Exception {
         String configuredPort = System.getProperty("ts3x.test.port", "");
         Assume.assumeFalse("Requires an explicitly configured local test server", configuredPort.isEmpty());
         int port = Integer.parseInt(configuredPort);
-        String expected = System.getProperty("ts3x.test.generation");
         LocalIdentity identity = LocalIdentity.generateNew(8);
         String originalWireUid;
         try (Probe admin = new Probe(port, "TS3X integration admin", identity,
                 System.getProperty("ts3x.test.token", ""));
              Probe peer = new Probe(port, "TS3X integration peer", LocalIdentity.generateNew(8), "")) {
-            assertEquals(ServerProtocolProfile.Generation.valueOf(expected), admin.profile.get().getGeneration());
+            assertEquals(ServerProtocolProfile.Generation.TS3, admin.profile.get().getGeneration());
             await("Own UID is announced", () -> !admin.ownUid().isEmpty());
             originalWireUid = admin.ownUid();
-            assertEquals("TS6".equals(expected) ? 32 : 20, Base64.getDecoder().decode(admin.ownUid()).length);
+            assertEquals(20, Base64.getDecoder().decode(admin.ownUid()).length);
             assertEquals(admin.profile.get().getGeneration(), ServerProtocolProfile.unknown()
                     .mergeVersionResponse(admin.exec("version")).getGeneration());
             assertTrue(admin.socket.listChannels().iterator().hasNext());
@@ -163,7 +162,7 @@ public class LiveServerCompatibilityTest {
         try (Probe reconnected = new Probe(port, "TS3X reconnect", identity, "")) {
             await("Reconnected UID", () -> !reconnected.ownUid().isEmpty());
             assertEquals(originalWireUid, reconnected.ownUid());
-            assertEquals(ServerProtocolProfile.Generation.valueOf(expected), reconnected.profile.get().getGeneration());
+            assertEquals(ServerProtocolProfile.Generation.TS3, reconnected.profile.get().getGeneration());
             pass("reconnect with the same identity and a new session");
         }
     }

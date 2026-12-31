@@ -1,357 +1,278 @@
 package com.morsen.ts3xclient
 
 import android.Manifest
-import android.app.Notification
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.wifi.WifiManager
-import android.os.PowerManager
-import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
-import androidx.core.app.NotificationCompat
+import android.os.PowerManager
+import android.os.SystemClock
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.morsen.ts3xclient.protocol.TeamSpeakForegroundSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** The connected voice session is process-owned rather than Activity-owned. */
-internal object VoiceSession {
-    @Volatile private var instance: Ts3jBackend? = null
-    @Synchronized fun backend(context: Context): Ts3jBackend =
-        instance ?: Ts3jBackend(context.applicationContext).also { instance = it }
-    @Volatile var notificationPtt = false
-}
-
-class VoiceSessionService : Service() {
+open class VoiceSessionService : Service() {
     companion object {
+        internal const val START = "com.morsen.ts3xclient.voice.START"
         private const val CHANNEL_ID = "ts3x_connected_voice"
         private const val NOTIFICATION_ID = 4720
-        private const val POKE_CHANNEL_ID = "ts3x_incoming_poke"
-        private const val POKE_NOTIFICATION_BASE = 4900
-        private const val ACTION_START = "com.morsen.ts3xclient.voice.START"
-        private const val ACTION_STOP = "com.morsen.ts3xclient.voice.STOP"
-        private const val ACTION_MIC = "com.morsen.ts3xclient.voice.MIC"
-        private const val ACTION_OUTPUT = "com.morsen.ts3xclient.voice.OUTPUT"
-        private const val ACTION_PTT = "com.morsen.ts3xclient.voice.PTT"
-        private const val ACTION_DISCONNECT = "com.morsen.ts3xclient.voice.DISCONNECT"
+        private const val LOCK_TIMEOUT = 5 * 60_000L
+
+        // Called by the visible Activity, never by a worker or an automatic reconnect.
         fun start(context: Context) {
-            val intent = Intent(context, VoiceSessionService::class.java).setAction(ACTION_START)
-            ContextCompat.startForegroundService(context, intent)
-        }
-        fun stop(context: Context) {
-            context.stopService(Intent(context, VoiceSessionService::class.java))
+            if (!VoiceSession.connecting && !VoiceSession.connected) return
+            runCatching {
+                ContextCompat.startForegroundService(context,
+                    Intent(context, VoiceSessionService::class.java).setAction(START))
+            }.onFailure {
+                ConnectionDiagnostics.event("service.start.failed", it.javaClass.simpleName)
+                Toast.makeText(context, "后台语音启动失败，请返回应用重试并检查后台运行权限。", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var updater: Job? = null
+    internal open val session: VoiceControls get() = VoiceSession
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val commands = Mutex()
     private lateinit var manager: NotificationManager
-    private val pokeSequence = java.util.concurrent.atomic.AtomicInteger(0)
-    private val backend get() = VoiceSession.backend(applicationContext)
-    private var connectivityManager: ConnectivityManager? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastStartId = 0
+    private var generation = 0L
+    private var promoted = false
+    private var microphone = false
+    private var since = 0L
+    private var displayed: VoiceCard? = null
+    private var updater: Job? = null
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-
-    /** These are session-scoped; never keep them for a disconnected backend. */
-    private fun acquireSessionLocks() {
-        if (!backend.connected) return
-        if (cpuWakeLock?.isHeld != true) {
-            runCatching {
-                val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-                val lock = cpuWakeLock ?: power.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "TS3XClient:VoiceSession"
-                ).apply { setReferenceCounted(false) }.also { cpuWakeLock = it }
-                lock.acquire()
-            }.onFailure {
-                ConnectionDiagnostics.event("power.wakelock.acquire.failed", it.javaClass.simpleName)
-                Log.w("TS3X_CONN", "Could not acquire CPU wake lock", it)
-            }
-        }
-        if (wifiLock?.isHeld != true) {
-            runCatching {
-                val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                @Suppress("DEPRECATION")
-                val lock = wifiLock ?: wifi.createWifiLock(
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF,
-                    "TS3XClient:VoiceWifi"
-                ).apply { setReferenceCounted(false) }.also { wifiLock = it }
-                lock.acquire()
-            }.onFailure {
-                ConnectionDiagnostics.event("power.wifilock.acquire.failed", it.javaClass.simpleName)
-                Log.w("TS3X_CONN", "Could not acquire Wi-Fi lock", it)
-            }
-        }
-        ConnectionDiagnostics.event(
-            "power.locks.acquired",
-            "cpu=${cpuWakeLock?.isHeld == true} wifi=${wifiLock?.isHeld == true}"
-        )
-    }
-
-    private fun releaseSessionLocks(reason: String) {
-        val cpuHeld = cpuWakeLock?.isHeld == true
-        val wifiHeld = wifiLock?.isHeld == true
-        runCatching { if (cpuHeld) cpuWakeLock?.release() }
-            .onFailure { Log.w("TS3X_CONN", "CPU wake lock release failed", it) }
-        runCatching { if (wifiHeld) wifiLock?.release() }
-            .onFailure { Log.w("TS3X_CONN", "Wi-Fi lock release failed", it) }
-        ConnectionDiagnostics.event("power.locks.released", "reason=$reason cpu=$cpuHeld wifi=$wifiHeld")
-    }
+    private var renewAt = 0L
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
 
     override fun onCreate() {
         super.onCreate()
         ConnectionDiagnostics.initialize(applicationContext)
         ConnectionDiagnostics.event("service.created")
-        ConnectionDiagnostics.network(applicationContext, "service-created")
-        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
-        connectivityManager = cm
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                ConnectionDiagnostics.event("network.available")
-                ConnectionDiagnostics.network(applicationContext, "available")
-            }
-            override fun onLost(network: Network) {
-                ConnectionDiagnostics.event("network.lost")
-                ConnectionDiagnostics.network(applicationContext, "lost")
-            }
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                ConnectionDiagnostics.event("network.capabilities", "validated=${capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} " +
-                    "wifi=${capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} " +
-                    "cellular=${capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)} " +
-                    "vpn=${capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}")
-            }
-        }
-        runCatching { cm?.registerDefaultNetworkCallback(callback); networkCallback = callback }
-            .onFailure { ConnectionDiagnostics.event("network.callback.failed", it.javaClass.simpleName) }
         manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "TeamSpeak voice connection", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "Voice connection and audio controls"
+        manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "语音通话",
+            NotificationManager.IMPORTANCE_LOW).apply {
+            description = "在通知栏和锁屏查看通话状态、控制声音或断开连接"
             setShowBadge(false)
         })
-        manager.createNotificationChannel(NotificationChannel(
-            POKE_CHANNEL_ID,
-            "TeamSpeak pokes",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Incoming poke messages from other TeamSpeak clients"
-            enableVibration(true)
-        })
-    }
-
-    private fun showIncomingPoke(sender: String, message: String) {
-        if (!backend.connected) return
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED) {
-            Log.w("TS3X_POKE", "Notification permission not granted")
-            return
-        }
-        val launch = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = NotificationCompat.Builder(this, POKE_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle("TeamSpeak · $sender")
-            .setContentText(message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-            .setContentIntent(launch)
-            .setAutoCancel(true)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .build()
-        manager.notify(POKE_NOTIFICATION_BASE + pokeSequence.incrementAndGet(), notification)
-    }
-
-    private fun promoteSessionForeground(): Boolean = TeamSpeakForegroundSession.start(
-        object : TeamSpeakForegroundSession.Host {
-            override fun hasMicrophonePermission() = ContextCompat.checkSelfPermission(
-                this@VoiceSessionService, Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-
-            override fun startForeground(microphone: Boolean) {
-                val notification = buildNotification()
-                if (Build.VERSION.SDK_INT >= 29) {
-                    var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    if (microphone && Build.VERSION.SDK_INT >= 30) {
-                        types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    }
-                    this@VoiceSessionService.startForeground(NOTIFICATION_ID, notification, types)
-                } else this@VoiceSessionService.startForeground(NOTIFICATION_ID, notification)
-            }
-
-            override fun stopCapture() {
-                backend.stopAlwaysOn()
-                backend.stopPushToTalk()
-                VoiceSession.notificationPtt = false
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) = changed()
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = changed()
+            private fun changed() {
+                scope.launch { if (promoted) updateWifiLock() }
             }
         }
-    )
+        runCatching {
+            connectivity.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }.onFailure { ConnectionDiagnostics.event("network.callback.failed", it.javaClass.simpleName) }
+    }
+
+    private fun updateWifiLock() {
+        runCatching {
+            val wifi = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            if (wifi && wifiLock?.isHeld != true) {
+                val system = applicationContext.getSystemService(WifiManager::class.java)
+                @Suppress("DEPRECATION")
+                val lock = wifiLock ?: system.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                    "TS3XClient:VoiceWifi").apply { setReferenceCounted(false) }.also { wifiLock = it }
+                lock.acquire()
+            } else if (!wifi && wifiLock?.isHeld == true) wifiLock?.release()
+        }.onFailure { ConnectionDiagnostics.event("power.wifilock.failed", it.javaClass.simpleName) }
+    }
+
+    // The timeout also bounds CPU use if the main thread stalls before teardown.
+    private fun maintainLocks() {
+        val now = SystemClock.elapsedRealtime()
+        if (now < renewAt) return
+        renewAt = now + LOCK_TIMEOUT - 60_000L
+        runCatching {
+            val lock = cpuWakeLock ?: getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TS3XClient:VoiceSession")
+                .apply { setReferenceCounted(false) }.also { cpuWakeLock = it }
+            lock.acquire(LOCK_TIMEOUT)
+        }.onFailure {
+            renewAt = now + 30_000L
+            ConnectionDiagnostics.event("power.wakelock.failed", it.javaClass.simpleName)
+        }
+        updateWifiLock()
+        ConnectionDiagnostics.event("power.locks.acquired",
+            "cpu=${cpuWakeLock?.isHeld == true} wifi=${wifiLock?.isHeld == true}")
+    }
+
+    private fun releaseLocks() {
+        renewAt = 0L
+        runCatching { if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        ConnectionDiagnostics.event("power.locks.released",
+            "cpu=${cpuWakeLock?.isHeld == true} wifi=${wifiLock?.isHeld == true}")
+    }
+
+    private fun notification(card: VoiceCard) = voiceNotification(card, since) { action ->
+        // Intent extras do not participate in PendingIntent identity. Use a unique URI.
+        val intent = Intent(this, javaClass).setAction(action.name)
+            .setData(Uri.fromParts("tewi-voice", generation.toString(), null))
+        PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private fun hasMic() = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+
+    private fun promote() = TeamSpeakForegroundSession.start(object : TeamSpeakForegroundSession.Host {
+        override fun hasMicrophonePermission() = hasMic()
+
+        override fun startForeground(microphone: Boolean) {
+            val card = VoiceCard.pending
+            if (Build.VERSION.SDK_INT >= 29) {
+                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                if (microphone && Build.VERSION.SDK_INT >= 30) {
+                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                this@VoiceSessionService.startForeground(NOTIFICATION_ID, notification(card), types)
+            } else this@VoiceSessionService.startForeground(NOTIFICATION_ID, notification(card))
+            displayed = card
+        }
+
+        override fun stopCapture() = session.allowCapture(false)
+    })
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ConnectionDiagnostics.event("service.command", "action=${intent?.action?.substringAfterLast('.') ?: "null"} " +
-            "connected=${backend.connected} startId=$startId")
-        if (intent?.action == ACTION_STOP) {
-            updater?.cancel()
-            releaseSessionLocks("stop-command")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (!backend.connected) {
-            releaseSessionLocks("not-connected")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        val microphoneReady = try {
-            promoteSessionForeground().also {
-                ConnectionDiagnostics.event("service.foreground", "microphone=$it")
+        lastStartId = startId
+        if (intent?.action == START) {
+            val newSession = !promoted || generation != session.generation
+            if (newSession) {
+                generation = session.generation
+                since = 0
+                displayed = null
             }
-        } catch (e: Exception) {
-            Log.e("TS3X_VOICE_SERVICE", "Unable to start foreground voice service", e)
-            releaseSessionLocks("foreground-start-failed")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (microphoneReady && (intent == null || intent.action == ACTION_START) &&
-            backend.audioInputMode() == AudioInputMode.ALWAYS_ON && !backend.isInputMuted()) {
-            backend.startAlwaysOn()
-        }
-        when (intent?.action) {
-            ACTION_MIC -> serviceScope.launch {
-                if (backend.connected && (!backend.isInputMuted() || microphoneReady)) {
-                    if (!backend.isInputMuted()) {
-                        backend.stopPushToTalk()
-                        VoiceSession.notificationPtt = false
+            // Promote even if a very fast login failure already arrived, then stop promptly.
+            // Notification actions never renegotiate while-in-use permissions in the background.
+            if (newSession || hasMic() != microphone) {
+                try {
+                    microphone = promote()
+                    promoted = true
+                    ConnectionDiagnostics.event("service.foreground", "microphone=$microphone")
+                } catch (error: Exception) {
+                    ConnectionDiagnostics.event("service.foreground.failed", error.javaClass.simpleName)
+                    Toast.makeText(this, "无法启动后台语音，麦克风已暂停。请返回应用检查权限。",
+                        Toast.LENGTH_LONG).show()
+                    finishSession()
+                    return START_NOT_STICKY
+                }
+            }
+            if (session.connecting || session.connected) {
+                session.allowCapture(microphone)
+                if (microphone) scope.launch(Dispatchers.IO) { session.resumeAfterPromotion() }
+                // Restore a dismissed notification on the next explicit visit.
+                if (!newSession) displayed = null
+            }
+            refresh()
+            if (promoted && updater?.isActive != true) {
+                updater = scope.launch {
+                    while (isActive && promoted) {
+                        delay(600)
+                        refresh()
                     }
-                    withContext(Dispatchers.IO) { backend.toggleInputMuted() }
-                    publish()
                 }
             }
-            ACTION_OUTPUT -> {
-                if (backend.connected) {
-                    backend.setPlaybackMuted(!backend.audioStats().playbackMuted)
-                    publish()
-                }
-            }
-            ACTION_PTT -> {
-                if (backend.connected && microphoneReady && backend.audioInputMode() == AudioInputMode.PTT && !backend.isInputMuted()) {
-                    if (VoiceSession.notificationPtt) {
-                        backend.stopPushToTalk()
-                        VoiceSession.notificationPtt = false
-                    } else {
-                        val result = backend.startPushToTalk()
-                        VoiceSession.notificationPtt = result.isSuccess
-                    }
-                    publish()
-                }
-            }
-            ACTION_DISCONNECT -> serviceScope.launch {
-                backend.stopPushToTalk()
-                VoiceSession.notificationPtt = false
-                withContext(Dispatchers.IO) { backend.disconnect() }
-                updater?.cancel()
-                releaseSessionLocks("user-disconnect")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
+        } else if (!promoted) {
+            stopSelfResult(startId)
+        } else if (intent?.data?.schemeSpecificPart == generation.toString()) {
+            val command = VoiceAction.entries.firstOrNull { it.name == intent.action }
+            if (command?.opensMicrophone == true && getSystemService(KeyguardManager::class.java).isDeviceLocked) {
+                Toast.makeText(this, "请先解锁手机再开麦", Toast.LENGTH_SHORT).show()
+            } else if (command != null) dispatch(command, generation)
         }
-        if (!backend.connected) {
-            releaseSessionLocks("not-connected")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        acquireSessionLocks()
-        if (updater?.isActive != true) {
-            updater = serviceScope.launch {
-                while (isActive && backend.connected) {
-                    publish()
-                    delay(1_500L)
-                }
-                if (!backend.connected) {
-                    ConnectionDiagnostics.event("service.connection.inactive")
-                    releaseSessionLocks("connection-lost")
-                    VoiceSession.notificationPtt = false
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            }
-        }
-        return START_STICKY
+        // A killed process has lost its socket. Never silently reopen the microphone.
+        return START_NOT_STICKY
     }
 
-    private fun action(name: String, action: String, requestCode: Int): NotificationCompat.Action {
-        val intent = Intent(this, VoiceSessionService::class.java).setAction(action)
-        val pending = PendingIntent.getService(this, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return NotificationCompat.Action.Builder(0, name, pending).build()
+    private fun activeCard() = VoiceCard.active(session.stats(), microphone)
+
+    private fun dispatch(command: VoiceAction, id: Long) {
+        scope.launch {
+            commands.withLock {
+                if (!promoted || generation != id || session.generation != id || session.connecting ||
+                    !session.connected || command !in activeCard().actions) return@withLock
+                runCatching { withContext(Dispatchers.IO) { session.perform(command, id) } }
+                    .onFailure { ConnectionDiagnostics.event("service.command.failed", it.javaClass.simpleName) }
+                if (isActive && generation == id) refresh()
+            }
+        }
     }
 
-    private fun buildNotification(): Notification {
-        val stats = backend.audioStats()
-        val mode = backend.audioInputMode()
-        val launch = PendingIntent.getActivity(this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val state = when {
-            stats.inputMuted -> "Microphone muted"
-            mode == AudioInputMode.PTT && VoiceSession.notificationPtt -> "Transmitting (PTT ON)"
-            mode == AudioInputMode.PTT -> "Push to talk"
-            else -> "Voice activated"
+    private fun refresh() {
+        if (!promoted) return
+        if (generation != session.generation) {
+            if (!session.connected && !session.connecting) finishSession()
+            return
         }
-        val title = backend.serverName()?.takeIf { it.isNotBlank() } ?: "TeamSpeak server"
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle("TS3X · $title")
-            .setContentText("Connected · $state")
-            .setContentIntent(launch)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setSilent(true)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .addAction(action(if (stats.inputMuted) "Unmute mic" else "Mute mic", ACTION_MIC, 11))
-            .addAction(action(if (stats.playbackMuted) "Sound on" else "Sound off", ACTION_OUTPUT, 12))
-        if (mode == AudioInputMode.PTT) {
-            builder.addAction(action(if (VoiceSession.notificationPtt) "PTT off" else "PTT on", ACTION_PTT, 13))
+        val card = when {
+            session.connecting -> VoiceCard.pending
+            session.connected -> {
+                if (since == 0L) since = System.currentTimeMillis()
+                activeCard()
+            }
+            else -> return finishSession()
         }
-        builder.addAction(action("Disconnect", ACTION_DISCONNECT, 14))
-        return builder.build()
+        maintainLocks()
+        if (displayed == card) return
+        runCatching {
+            manager.notify(NOTIFICATION_ID, notification(card))
+            displayed = card
+        }.onFailure { ConnectionDiagnostics.event("service.notify.failed", it.javaClass.simpleName) }
     }
 
-    private fun publish() {
-        if (backend.connected) manager.notify(NOTIFICATION_ID, buildNotification())
+    private fun finishSession() {
+        updater?.cancel()
+        promoted = false
+        releaseLocks()
+        session.allowCapture(false)
+        if (session === VoiceSession && !session.connecting && !session.connected) {
+            FullFunctionRuntime.active = false
+            if (since != 0L) LowFunctionMonitorWorker.sync(applicationContext)
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelfResult(lastStartId)
     }
 
     override fun onDestroy() {
-        ConnectionDiagnostics.event("service.destroyed", "connected=${backend.connected}")
-        releaseSessionLocks("service-destroyed")
-        networkCallback?.let { callback ->
-            runCatching { connectivityManager?.unregisterNetworkCallback(callback) }
+        scope.cancel()
+        if (promoted) {
+            if (generation == session.generation) session.allowCapture(false)
+            releaseLocks()
         }
-        networkCallback = null
-        updater?.cancel()
-        serviceScope.coroutineContext[Job]?.cancel()
+        networkCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+        ConnectionDiagnostics.event("service.destroyed", "connected=${session.connected}")
         super.onDestroy()
     }
+
     override fun onBind(intent: Intent?): IBinder? = null
 }

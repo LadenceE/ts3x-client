@@ -20,7 +20,7 @@ public class TeamSpeakAvatarPublicationTest {
 
     @Test public void strictServerAcceptsContentHashUploadAndAnotherClientDownloadsItsUidFile() throws Exception {
         String expectedHash = "e26bf868998907f0684107767a194611";
-        String uid = Base64.getEncoder().encodeToString(new byte[32]);
+        String uid = Base64.getEncoder().encodeToString(new byte[20]);
         String storedPath = "/" + TeamSpeakIdentity.avatarFileName(uid);
         CompletableFuture<byte[]> stored = new CompletableFuture<>();
         CompletableFuture<Void> served = new CompletableFuture<>();

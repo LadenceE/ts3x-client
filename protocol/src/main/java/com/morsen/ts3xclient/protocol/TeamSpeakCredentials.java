@@ -9,7 +9,7 @@ public final class TeamSpeakCredentials {
     private TeamSpeakCredentials() { }
 
     /**
-     * clientinit expects Base64(SHA-1(UTF-8 password)) on TS3 and TS6. ts3j's
+     * clientinit expects Base64(SHA-1(UTF-8 password)) on TS3. ts3j's
      * connect() copies this argument verbatim; its joinChannel() hashes its own
      * argument separately. Keep saved/user-facing passwords as their original text.
      * This is a protocol encoding, not an encrypted password store.

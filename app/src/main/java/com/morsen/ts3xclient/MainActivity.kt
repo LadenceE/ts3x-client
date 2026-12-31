@@ -122,8 +122,6 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Image as ChatImageIcon
-import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.TouchApp
@@ -407,17 +405,6 @@ private fun parseSharedServerInvite(uri: Uri?): SharedServerInvite? {
         }
     }
 
-    // Official long TeamSpeak links contain only a public hostname and optional port.
-    // Never accept clear-text credentials or legacy ts3x:// query parameters.
-    if (scheme == "https" && linkHost in setOf("tmspk.gg", "www.tmspk.gg") &&
-        path.startsWith("/s/")) {
-        val serverHost = Uri.decode(path.removePrefix("/s/")).trim()
-        if (!isValidInviteHost(serverHost)) return null
-        val portValue = uri.getQueryParameter("port")
-        val serverPort = if (portValue.isNullOrBlank()) 9987
-            else portValue.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-        return SharedServerInvite(host = serverHost, port = serverPort)
-    }
     return null
 }
 
@@ -426,121 +413,14 @@ private fun isValidInviteHost(host: String): Boolean =
         host.none { it.isWhitespace() || it in "/\\?#@" } &&
         !host.contains("..")
 
-/**
- * Resolve TeamSpeak 6 short invite codes via the invite lookup API.
- * Resolve official tmspk.gg short codes to a server address via TeamSpeak's invite API.
- */
-private suspend fun resolveTeamSpeakInvite(uri: Uri): SharedServerInvite? =
-    withContext(Dispatchers.IO) {
-        parseSharedServerInvite(uri)?.let { return@withContext it }
-
-        val scheme = uri.scheme?.lowercase(Locale.ROOT)
-        val domain = uri.host?.lowercase(Locale.ROOT)
-        val code = when {
-            scheme == "https" && domain in setOf("tmspk.gg", "www.tmspk.gg") ->
-                uri.pathSegments.singleOrNull()
-            else -> null
-        }?.takeIf { Regex("^[A-Za-z0-9_-]{4,96}$").matches(it) }
-        if (code == null) {
-            Log.w("TS3X_INVITE", "Unsupported invite URL or malformed short code")
-            return@withContext null
-        }
-
-        val lookup = "https://invites.teamspeak.com/query/?id=" +
-            java.net.URLEncoder.encode(code, "UTF-8")
-        // The TeamSpeak invite service requires browser-navigation headers on some
-        // Cloudflare routes. Use one ordinary HTTPS request with system DNS and
-        // OkHttp's default protocol negotiation (no special DNS or protocol retries).
-        val request = Request.Builder()
-            .url(lookup)
-            .get()
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
-            .header("Accept-Language", "ru,en;q=0.9,en-US;q=0.8,de;q=0.6")
-            .header("Cache-Control", "max-age=0")
-            .header("Upgrade-Insecure-Requests", "1")
-            .header("Sec-Fetch-Dest", "document")
-            .header("Sec-Fetch-Mode", "navigate")
-            .header("Sec-Fetch-Site", "none")
-            .header("Sec-Fetch-User", "?1")
-            .header("DNT", "1")
-            .build()
-        val client = OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(7, TimeUnit.SECONDS)
-            .callTimeout(12, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-        val response = try {
-            client.newCall(request).execute().use { http ->
-                if (!http.isSuccessful) {
-                    Log.w("TS3X_INVITE", "Invite lookup failed: HTTP ${http.code}")
-                    null
-                } else {
-                    http.body?.string()?.takeIf { it.isNotBlank() }
-                }
-            }
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            Log.w("TS3X_INVITE", "Invite lookup failed: ${error.javaClass.simpleName}")
-            null
-        }
-        if (response == null) return@withContext null
-
-        try {
-            val json = org.json.JSONObject(response)
-            if (json.optString("id") != code || json.optString("type") != "server") {
-                Log.w("TS3X_INVITE", "Unexpected invite ID or type")
-                return@withContext null
-            }
-            val expires = json.optLong("expires", 0L)
-            if (expires > 0 && expires <= System.currentTimeMillis() / 1000L) {
-                Log.w("TS3X_INVITE", "Invite has expired")
-                return@withContext null
-            }
-            val address = json.optString("address").trim()
-            val hostAndPort = parseInviteServerAddress(address)
-            if (hostAndPort == null) {
-                Log.w("TS3X_INVITE", "Invite API returned an invalid server address")
-                return@withContext null
-            }
-            val name = json.optString("name").trim().take(128)
-            Log.i("TS3X_INVITE", "Invite resolved to ${hostAndPort.first}:${hostAndPort.second}")
-            SharedServerInvite(hostAndPort.first, hostAndPort.second, name)
-        } catch (error: org.json.JSONException) {
-            Log.w("TS3X_INVITE", "Malformed invite API JSON: ${error.message}")
-            null
-        }
-    }
-
-private fun parseInviteServerAddress(address: String): Pair<String, Int>? {
-    if (address.isBlank()) return null
-    val host: String
-    val portText: String?
-    if (address.startsWith("[")) {
-        val end = address.indexOf(']')
-        if (end < 0) return null
-        host = address.substring(1, end)
-        val rest = address.substring(end + 1)
-        if (rest.isNotEmpty() && !rest.startsWith(":")) return null
-        portText = rest.takeIf { it.isNotEmpty() }?.substring(1)
-    } else {
-        if (address.count { it == ':' } > 1) return null
-        host = address.substringBefore(':')
-        portText = if (':' in address) address.substringAfter(':') else null
-    }
-    if (!isValidInviteHost(host) || host.contains(':')) return null
-    val port = if (portText == null) 9987 else
-        portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-    return host to port
-}
-
-private fun parseTeamSpeakServerUri(uri: Uri): SharedServerInvite? {
-    if (uri.scheme?.lowercase(java.util.Locale.ROOT) !in setOf("tsserver", "ts3server", "teamspeak")) return null
-    val host = uri.host ?: return null
-    if (!isValidInviteHost(host)) return null
-    val port = uri.getQueryParameter("port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 9987
+/** Parse locally. Never send invite contents to a lookup service. */
+private fun resolveTeamSpeakInvite(uri: Uri): SharedServerInvite? {
+    parseSharedServerInvite(uri)?.let { return it }
+    if (!uri.scheme.equals("ts3server", ignoreCase = true)) return null
+    val host = uri.host?.takeIf(::isValidInviteHost) ?: return null
+    val port = uri.getQueryParameter("port")?.toIntOrNull()
+        ?: uri.port.takeIf { it != -1 } ?: 9987
+    if (port !in 1..65535) return null
     return SharedServerInvite(host, port)
 }
 
@@ -771,9 +651,8 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         ConnectionDiagnostics.event("activity.foreground")
         // Re-evaluate while-in-use permission when returning from Android settings.
-        if (VoiceSession.backend(applicationContext).connected) {
-            runCatching { VoiceSessionService.start(this) }
-                .onFailure { Log.w("TS3X_VOICE_SERVICE", "Foreground session resume failed", it) }
+        if (VoiceSession.connecting || VoiceSession.backend(applicationContext).connected) {
+            VoiceSessionService.start(this)
         }
     }
 
@@ -853,11 +732,6 @@ private data class OpenChatConversation(
 internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, login: VoiceLogin) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val backend = remember { VoiceSession.backend(context) }
-    val screenSharing = remember(backend) { backend.screenSharing }
-    val screenState by screenSharing.state.collectAsState()
-    val streamsByPublisher = remember(screenState.streams) {
-        screenState.streams.filter { it.mode == 1 }.groupBy { it.publisher }.mapValues { it.value.first() }
-    }
     val profileStore = remember { ServerProfileStore(context) }
     val scope = rememberCoroutineScope()
     var openChatConversation by remember { mutableStateOf<OpenChatConversation?>(null) }
@@ -952,7 +826,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
     // successful long press that started over the Disconnect child area.
     var lastServerInfoOpenedAt by remember { mutableLongStateOf(0L) }
 
-    var pttPressed by remember { mutableStateOf(false) }
     val activeVoiceState = remember { mutableStateOf<Set<Int>>(emptySet()) }
     var activeVoiceClientIds by activeVoiceState
     var audioInputMode by remember {
@@ -970,43 +843,12 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
     ) { granted ->
         if (granted) {
             if (!backend.connected) return@rememberLauncherForActivityResult
-            runCatching { VoiceSessionService.start(context) }
-                .onFailure { Log.w("TS3X_VOICE_SERVICE", "Foreground session promotion failed", it) }
-            if (backend.isInputMuted()) {
-
-                status = "Microphone is muted"
-                return@rememberLauncherForActivityResult
-            }
-
-            val result = if (
-                backend.audioInputMode() == AudioInputMode.ALWAYS_ON
-            ) {
-                backend.startAlwaysOn()
-            } else {
-                // The original hold ended while the permission dialog was visible.
-                // A permission grant must never start an unattended PTT session.
-                Result.success(Unit)
-            }
-
-            pttPressed = false
-
-            status = if (result.isSuccess) "Connected"
-            else result.exceptionOrNull()?.message ?: "Could not start microphone"
+            VoiceSessionService.start(context)
+            status = if (backend.isInputMuted()) "麦克风已静音" else "已连接"
         } else {
             status = "Microphone permission denied"
         }
     }
-
-    val notificationPermissionLauncher =
-        rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestPermission()
-        ) { granted ->
-            status = if (granted) {
-                "Low function notifications enabled"
-            } else {
-                "Notification permission denied; background event alerts may be hidden"
-            }
-        }
 
     var passwordChannel by remember { mutableStateOf<BackendChannel?>(null) }
     var channelPassword by remember { mutableStateOf("") }
@@ -1135,7 +977,7 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
 
     // Separate, short voice-activity refresh: don't prolong the TX ring with the
     // channel/client 500 ms polling cadence. Allow only a brief packet-jitter gap.
-    LaunchedEffect(connected, audioInputMode, pttPressed, audioThreshold) {
+    LaunchedEffect(connected, audioInputMode, audioThreshold) {
         if (!connected) {
             activeVoiceClientIds = emptySet()
             return@LaunchedEffect
@@ -1144,7 +986,7 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
             val remoteIds = backend.activeVoiceClientIds()
             val stats = backend.audioStats()
             val localIds = if (backend.ownClientId > 0 && !stats.inputMuted &&
-                ((audioInputMode == AudioInputMode.PTT && pttPressed) ||
+                ((audioInputMode == AudioInputMode.PTT && stats.captureActive) ||
                     (audioInputMode == AudioInputMode.ALWAYS_ON && stats.micLevel > audioThreshold))) {
                 setOf(backend.ownClientId)
             } else emptySet()
@@ -1368,7 +1210,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
 
             if (!backend.connected) {
                 connected = false
-                pttPressed = false
 
                 status = "Connection lost"
                 FullFunctionRuntime.active = false
@@ -1381,19 +1222,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
             } else if (status == "Checking connection…") {
                 status = "Connected"
             }
-        }
-    }
-
-    // The voice connection is process-owned. Activity disposal must never disconnect it.
-    LaunchedEffect(connected) {
-        if (connected && backend.connected) {
-            try {
-                VoiceSessionService.start(context)
-            } catch (e: Exception) {
-                Log.e("TS3X_VOICE_SERVICE", "Foreground service start failed", e)
-            }
-        } else if (!backend.connected) {
-            VoiceSessionService.stop(context)
         }
     }
 
@@ -1613,20 +1441,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
         return profiles
     }
 
-    fun ensureNotificationPermission() {
-        if (
-            Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(
-                Manifest.permission.POST_NOTIFICATIONS
-            )
-        }
-    }
-
     fun syncLowMonitoring(runNow: Boolean = false) {
         refreshProfiles()
         LowFunctionMonitorWorker.sync(context)
@@ -1652,7 +1466,7 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
         // Prevent a periodic Low probe from starting while Full mode is active.
         FullFunctionRuntime.active = true
 
-        val attempt = resume ?: login.start(profile, backend)
+        val attempt = resume ?: login.start(context, profile, backend)
         scope.launch {
             val result = attempt.result.await()
             login.consume(attempt)
@@ -1719,6 +1533,36 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
         }
     }
 
+    // Only a Connect tap may request notifications. Retain just the bookmark ID through rotation.
+    var awaitingNotificationFor by rememberSaveable { mutableStateOf<String?>(null) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val id = awaitingNotificationFor ?: return@rememberLauncherForActivityResult
+        awaitingNotificationFor = null
+        if (!granted) android.widget.Toast.makeText(
+            context, "仍可连接。需要语音卡片时，请前往设置中的「后台语音」。", android.widget.Toast.LENGTH_LONG
+        ).show()
+        val selected = serverProfiles.firstOrNull { it.id == id }
+        if (selected != null) connectSavedServer(selected)
+        else status = profileStore.lastError ?: "未找到此收藏，请重新选择服务器。"
+    }
+
+    fun requestVoiceConnection(profile: SavedServerProfile) {
+        if (awaitingNotificationFor != null || connecting || disconnecting ||
+            backend.connected || login.pending != null) return
+        if (Build.VERSION.SDK_INT >= 33 && shouldRequestVoiceNotifications(context)) {
+            awaitingNotificationFor = profile.id
+            try {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            } catch (_: RuntimeException) {
+                awaitingNotificationFor = null
+            }
+        }
+        connectSavedServer(profile)
+    }
+
     LaunchedEffect(Unit) {
         login.pending?.let {
             connectSavedServer(it.profile, resume = it)
@@ -1767,7 +1611,7 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
 
         val invite = resolveTeamSpeakInvite(data)
         if (invite == null) {
-            status = "Unable to resolve invite link. Check whether the TeamSpeak invitation is valid and has not expired."
+            status = "无法识别 TS3 邀请链接，请检查服务器地址和端口。"
             Log.w("TS3X_INVITE", "Invite resolution failed delivery=${delivery.sequence}")
             return@LaunchedEffect
         }
@@ -1801,7 +1645,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
     fun toggleMicrophoneMute() {
         scope.launch {
             if (!backend.isInputMuted()) {
-                pttPressed = false
                 backend.stopPushToTalk()
             }
 
@@ -1811,8 +1654,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
 
             status = if (result.isSuccess) {
                 if (result.getOrThrow()) "Microphone muted" else "Connected"
-            } else if (backend.isStreamMicrophoneReserved()) {
-                context.getString(R.string.stream_mic_locked)
             } else if (backend.isInputMuted()) {
                 "已在本机静音，服务器未确认"
             } else {
@@ -1824,8 +1665,7 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
     fun beginPtt() {
         if (backend.audioInputMode() != AudioInputMode.PTT) return
         if (backend.isInputMuted()) {
-            status = if (backend.isStreamMicrophoneReserved()) context.getString(R.string.stream_mic_locked)
-                else "Microphone is muted"
+            status = "麦克风已静音"
             return
         }
 
@@ -1840,14 +1680,12 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
         }
 
         val result = backend.startPushToTalk()
-        pttPressed = result.isSuccess
 
         if (result.isFailure) status = "Could not start microphone"
     }
 
     fun endPtt() {
         backend.stopPushToTalk()
-        pttPressed = false
 
     }
 
@@ -1860,6 +1698,8 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                 context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.fromParts("package", context.packageName, null)))
             }.onFailure { microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        } else if (!VoiceSession.capturePermitted) {
+            VoiceSessionService.start(context)
         } else if (backend.audioInputMode() == AudioInputMode.ALWAYS_ON) {
             scope.launch {
                 val result = withContext(Dispatchers.IO) { backend.startAlwaysOn() }
@@ -2058,21 +1898,16 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
             secondary = Color(0xFF84D6AC)
         )
     ) {
-        val screenShareAction = rememberScreenShareAction(screenSharing, screenState)
         val audioControls: @Composable () -> Unit = {
             LiveAudioDock(
-                backend = backend, mode = audioInputMode, pttPressed = pttPressed,
+                backend = backend, mode = audioInputMode,
                 threshold = audioThreshold, nickname = nickname, ownAvatarPath = backend.savedAvatarPath(),
-                screenShareActive = screenState.publishing || screenState.starting,
-                screenShareSupported = screenState.supported, onScreenShare = screenShareAction,
                 onOpenSettings = { settingsGeneration++; showSettings = true },
                 onRetryMicrophone = ::retryMicrophone,
                 onToggleMute = ::toggleMicrophoneMute, onPttPress = ::beginPtt, onPttRelease = ::endPtt
             )
         }
-        if (screenState.watching != null) {
-            ScreenShareViewer(screenSharing, screenState, controls = audioControls)
-        } else Scaffold(
+        Scaffold(
             containerColor = DarkGreen,
             topBar = {
                 if (!connected) TopAppBar(
@@ -2264,9 +2099,10 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                                         },
                                     monitoringIntervalMinutes =
                                         monitoringIntervalMinutes,
-                                    connecting = connecting && currentProfileId == profile.id,
+                                    connecting = (connecting && currentProfileId == profile.id) ||
+                                        awaitingNotificationFor == profile.id,
                                     onConnect = {
-                                        connectSavedServer(profile)
+                                        requestVoiceConnection(profile)
                                     },
                                     onEdit = {
                                         editingServer = profile
@@ -2457,7 +2293,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                                     }
 
                                     disconnecting = true
-                                    pttPressed = false
                                     backend.stopPushToTalk()
                                     status = "Disconnecting…"
 
@@ -2691,7 +2526,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                             }
                             // Every occupant is an independently recycled item, including spacers.
                             itemsIndexed(members, key = { _, item -> "client:${item.id}" }, contentType = { _, _ -> "client" }) { index, client ->
-                                val stream = streamsByPublisher[client.id]
                                 ChannelMemberRow(
                                     first = index == 0,
                                     last = index == members.lastIndex,
@@ -2708,8 +2542,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                                     unreadCount = chatRevision.let {
                                         backend.unreadChatMessages(backend.privateChatKey(client))
                                     },
-                                    streamViewers = stream?.viewers ?: -1,
-                                    onWatchStream = stream?.let { active -> { screenSharing.watch(active) } }
                                 )
                             }
                         }
@@ -2718,7 +2550,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
             }
         }
 
-        ScreenShareError(screenSharing, screenState)
 
         openChatConversation?.let { chat ->
             Ts3ConversationDialog(
@@ -2787,7 +2618,7 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                                 inviteLinkError = null
                             },
                             label = {
-                                Text("ts3x://server/add?…")
+                                Text("ts3server://…  /  ts3x://server/add?…")
                             },
                             singleLine = false,
                             minLines = 2,
@@ -2898,9 +2729,6 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                     editingServer = null
                     refreshProfiles()
 
-                    if (profile.monitorEnabled) {
-                        ensureNotificationPermission()
-                    }
                     if (offerBackgroundSetup) monitoringBackgroundPrompt = true
 
                     syncLowMonitoring()
@@ -4513,6 +4341,10 @@ private fun SettingsDialog(
                     HorizontalDivider()
                 }
 
+                item { BackgroundVoiceSettings() }
+
+                item { HorizontalDivider() }
+
                 item {
                     Text(
                         stringResource(R.string.ui_034),
@@ -5072,13 +4904,9 @@ private fun AudioInputModePicker(
 private fun LiveAudioDock(
     backend: Ts3jBackend,
     mode: AudioInputMode,
-    pttPressed: Boolean,
     threshold: Float,
     nickname: String,
     ownAvatarPath: String?,
-    screenShareActive: Boolean,
-    screenShareSupported: Boolean,
-    onScreenShare: () -> Unit,
     onOpenSettings: () -> Unit,
     onRetryMicrophone: () -> Unit,
     onToggleMute: () -> Unit,
@@ -5088,7 +4916,7 @@ private fun LiveAudioDock(
     var stats by remember(backend) { mutableStateOf(backend.audioStats()) }
     var levels by remember(mode) { mutableStateOf(List(28) { 0f }) }
     val context = LocalContext.current
-    fun hasPermission() = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+    fun hasPermission() = VoiceSession.capturePermitted && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
         PackageManager.PERMISSION_GRANTED
     var permissionGranted by remember(context) { mutableStateOf(hasPermission()) }
     LaunchedEffect(backend, mode) {
@@ -5106,8 +4934,8 @@ private fun LiveAudioDock(
             delay(85L)
         }
     }
-    AudioDock(mode, stats, pttPressed, stats.inputMuted, levels, threshold, nickname,
-        ownAvatarPath, screenShareActive, screenShareSupported, onScreenShare,
+    AudioDock(mode, stats, stats.inputMuted, levels, threshold, nickname,
+        ownAvatarPath,
         onOpenSettings, permissionGranted, onRetryMicrophone, onToggleMute, onPttPress, onPttRelease)
 }
 
@@ -5115,15 +4943,11 @@ private fun LiveAudioDock(
 private fun AudioDock(
     mode: AudioInputMode,
     audioStats: AudioStats,
-    pttPressed: Boolean,
     micMuted: Boolean,
     levels: List<Float>,
     threshold: Float,
     nickname: String,
     ownAvatarPath: String?,
-    screenShareActive: Boolean,
-    screenShareSupported: Boolean,
-    onScreenShare: () -> Unit,
     onOpenSettings: () -> Unit,
     permissionGranted: Boolean,
     onRetryMicrophone: () -> Unit,
@@ -5135,7 +4959,7 @@ private fun AudioDock(
     val pttPress by rememberUpdatedState(onPttPress)
     val pttRelease by rememberUpdatedState(onPttRelease)
     val retryCapture = mode == AudioInputMode.ALWAYS_ON && !audioStats.captureActive
-    val onAir = pttPressed && audioStats.captureActive && !audioStats.captureFailed
+    val onAir = mode == AudioInputMode.PTT && audioStats.captureActive && !audioStats.captureFailed
     Surface(
         color = Color.Transparent,
         tonalElevation = 0.dp
@@ -5183,7 +5007,7 @@ private fun AudioDock(
                     when {
                         !audioStats.attached -> "音频不可用，请重连"
                         micMuted -> "已静音"
-                        !permissionGranted -> "无录音权限，只能听"
+                        !permissionGranted -> "麦克风不可用，只能听"
                         audioStats.captureFailed -> if (mode == AudioInputMode.PTT) "录音失败，再按 PTT" else "录音失败"
                         retryCapture -> "麦克风未启动"
                         mode == AudioInputMode.PTT && onAir -> "正在说话"
@@ -5195,7 +5019,6 @@ private fun AudioDock(
                     maxLines = 1
                 )
             }
-            ScreenShareDockButton(screenShareActive, screenShareSupported, onScreenShare)
             IconButton(onClick = onToggleMute, modifier = Modifier.size(36.dp)) {
                 Icon(
                     imageVector = if (micMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
@@ -5205,7 +5028,7 @@ private fun AudioDock(
             }
             if (audioStats.attached && !micMuted && (!permissionGranted || retryCapture)) {
                 TextButton(onClick = onRetryMicrophone) {
-                    Text(if (permissionGranted) "重试" else "去授权")
+                    Text(if (permissionGranted) "重试" else "启用")
                 }
             } else if (mode == AudioInputMode.PTT) {
                 Box(
@@ -6334,12 +6157,7 @@ private fun ConversationMessageBubble(message: BackendChatMessage) {
     val outgoing = message.outgoing
     var imageLoadFailed by remember(imageUrl) { mutableStateOf(false) }
     var showLargeImage by remember { mutableStateOf(false) }
-    val copyText = parsed.cloudAttachment?.let { cloud ->
-        buildString {
-            append(cloud.fileName)
-            if (parsed.body.isNotBlank()) append("\n").append(parsed.body)
-        }
-    } ?: message.text
+    val copyText = message.text
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -6374,43 +6192,6 @@ private fun ConversationMessageBubble(message: BackendChatMessage) {
                         style = MaterialTheme.typography.labelMedium
                     )
                     Spacer(Modifier.height(3.dp))
-                }
-                parsed.cloudAttachment?.let { attachment ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            if (attachment.image) Icons.Filled.ChatImageIcon else Icons.Filled.InsertDriveFile,
-                            contentDescription = null,
-                            modifier = Modifier.size(34.dp),
-                            tint = GreenAccent
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f, fill = false)) {
-                            Text(
-                                attachment.fileName,
-                                color = TextPrimary,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            attachment.fileSize?.let { fileSize ->
-                                Text(
-                                    formatByteCount(fileSize),
-                                    color = TextSecondary,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        localizedLabel(
-                            "myTeamSpeak cloud attachment · preview requires cloud access",
-                            "myTeamSpeak-Datei · Vorschau benötigt Cloud-Zugriff",
-                            "Файл myTeamSpeak · для просмотра нужен доступ к облаку"
-                        ),
-                        color = TextSecondary,
-                        style = MaterialTheme.typography.labelSmall
-                    )
                 }
                 if (imageUrl != null) {
                     if (imageLoadFailed) {
@@ -6676,7 +6457,7 @@ private fun ChannelDetailsCard(
                         localizedLabel("Channel chat", "Kanalchat", "Чат канала"),
                         modifier = Modifier.padding(end = if (unreadCount > 0) 12.dp else 0.dp,
                             top = if (unreadCount > 0) 6.dp else 0.dp), tint = GreenAccent)
-                    CountBubble(unreadCount, Modifier.align(Alignment.TopEnd), animated = false,
+                    UnreadBadge(unreadCount, Modifier.align(Alignment.TopEnd),
                         description = stringResource(R.string.chat_unread, unreadCount))
                 }
             }
@@ -6883,8 +6664,6 @@ private fun ChannelMemberRow(
     activeVoiceState: State<Set<Int>>,
     onOpenChat: () -> Unit,
     unreadCount: Int,
-    streamViewers: Int,
-    onWatchStream: (() -> Unit)?
 ) {
     val transmitting by remember(client.id, activeVoiceState) {
         derivedStateOf { client.id in activeVoiceState.value }
@@ -6897,7 +6676,7 @@ private fun ChannelMemberRow(
             bottom = if (last) 6.dp else 0.dp)
         .clip(shape).background(Brush.horizontalGradient(listOf(MemberSurfaceStart, MemberSurfaceEnd)))) {
         TeamSpeakClientRow(client, serverHost, serverPort, avatarCacheRevision, groupIconIds,
-            roleIconRevision, backend, transmitting, onOpenChat, unreadCount, streamViewers, onWatchStream)
+            roleIconRevision, backend, transmitting, onOpenChat, unreadCount)
         if (!last) Spacer(Modifier.padding(start = 42.dp, end = 8.dp).fillMaxWidth().height(1.dp)
             .background(Brush.horizontalGradient(listOf(Color.Transparent, GreenAccent.copy(alpha = 0.3f), Color.Transparent))))
     }
@@ -6915,8 +6694,6 @@ private fun TeamSpeakClientRow(
     isTransmitting: Boolean,
     onOpenChat: () -> Unit,
     unreadCount: Int,
-    streamViewers: Int,
-    onWatchStream: (() -> Unit)?
 ) {
     val context = LocalContext.current
     var menuExpanded by remember(client.id, serverHost, serverPort) { mutableStateOf(false) }
@@ -7042,8 +6819,8 @@ private fun TeamSpeakClientRow(
             )
             if (unreadCount > 0) {
                 Spacer(Modifier.width(5.dp))
-                CountBubble(unreadCount, modifier = Modifier.clickable(onClick = onOpenChat),
-                    description = stringResource(R.string.chat_unread, unreadCount), animated = false)
+                UnreadBadge(unreadCount, modifier = Modifier.clickable(onClick = onOpenChat),
+                    description = stringResource(R.string.chat_unread, unreadCount))
             }
             if (client.isAway) {
                 Spacer(Modifier.width(4.dp))
@@ -7079,7 +6856,6 @@ private fun TeamSpeakClientRow(
                 modifier = Modifier.size(15.dp), tint = TextSecondary)
             Spacer(Modifier.width(6.dp))
         }
-        if (onWatchStream != null) StreamMemberButton(streamViewers, onWatchStream)
         val roleIcons = client.serverGroupIds.mapNotNull { groupIconIds[it] }
             .filter { it != 0L }.distinct().take(3)
         val flag = countryFlagEmoji(client.countryCode)
@@ -7097,7 +6873,7 @@ private fun TeamSpeakClientRow(
     }
     }
     if (menuExpanded) {
-        Ts6ClientActionDialog(
+        ClientActionDialog(
             client = client,
             backend = backend,
             serverHost = serverHost,
@@ -7111,7 +6887,7 @@ private fun TeamSpeakClientRow(
 }
 
 @Composable
-private fun Ts6StatisticRow(label: String, value: String) {
+private fun ClientStatisticRow(label: String, value: String) {
     Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = TextSecondary, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -7120,7 +6896,7 @@ private fun Ts6StatisticRow(label: String, value: String) {
 }
 
 @Composable
-private fun Ts6ClientActionDialog(
+private fun ClientActionDialog(
     client: BackendClient,
     backend: Ts3jBackend,
     serverHost: String,
@@ -7250,7 +7026,7 @@ private fun Ts6ClientActionDialog(
                 ) {
                     if (page == "main") {
                         if (isSelf) item {
-                            Ts6ActionRow(Icons.Filled.Settings, localizedLabel("Toggle away status", "Abwesenheitsstatus umschalten", "Переключить состояние «Отошёл»"), true) {
+                            ClientActionRow(Icons.Filled.Settings, localizedLabel("Toggle away status", "Abwesenheitsstatus umschalten", "Переключить состояние «Отошёл»"), true) {
                                 awayEnabled = backend.isSelfAway()
                                 awayText = backend.selfAwayMessage()
                                 message = ""
@@ -7258,22 +7034,22 @@ private fun Ts6ClientActionDialog(
                             }
                         }
                         if (!isSelf) item {
-                            Ts6ActionRow(
+                            ClientActionRow(
                                 Icons.Filled.ChatBubbleOutline,
                                 localizedLabel("Messages", "Nachrichten", "Сообщения") +
                                     if (unreadCount > 0) " ($unreadCount)" else ""
                             ) { onClose(); onOpenChat() }
                         }
-                        item { Ts6ActionRow(Icons.Filled.TouchApp, localizedLabel("Poke", "Anstupsen", "Толкнуть")) { perform("Poke") { backend.pokeClient(client.id) } } }
-                        item { Ts6ActionRow(Icons.Filled.VolumeUp, localizedLabel("Adjust volume", "Lautstärke einstellen", "Регулировать громкость"), true) { page = "volume" } }
+                        item { ClientActionRow(Icons.Filled.TouchApp, localizedLabel("Poke", "Anstupsen", "Толкнуть")) { perform("Poke") { backend.pokeClient(client.id) } } }
+                        item { ClientActionRow(Icons.Filled.VolumeUp, localizedLabel("Adjust volume", "Lautstärke einstellen", "Регулировать громкость"), true) { page = "volume" } }
                         item {
-                            Ts6ActionRow(Icons.Filled.Info, localizedLabel("Connection information", "Verbindungsinformationen", "Информация о подключении"), true) {
+                            ClientActionRow(Icons.Filled.Info, localizedLabel("Connection information", "Verbindungsinformationen", "Информация о подключении"), true) {
                                 Log.i("TS3X_STATS", "ui.open clientId=${client.id} page=$page")
                                 page = "info"; message = ""; connectionData = emptyMap(); connectionLoading = true
                             }
                         }
                         item { Text(stringResource(R.string.ui_075), color = TextSecondary, modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 3.dp)) }
-                        item { Ts6ActionRow(Icons.Filled.Groups, localizedLabel("Server groups", "Servergruppen", "Группы сервера"), true) {
+                        item { ClientActionRow(Icons.Filled.Groups, localizedLabel("Server groups", "Servergruppen", "Группы сервера"), true) {
                             page = "servergroups"
                             serverGroups = backend.serverGroupSummaries()
                             scope.launch {
@@ -7298,7 +7074,7 @@ private fun Ts6ClientActionDialog(
                                 }
                             }
                         } }
-                        item { Ts6ActionRow(Icons.Filled.GroupWork, localizedLabel("Channel groups", "Kanalgruppen", "Группы канала"), true) {
+                        item { ClientActionRow(Icons.Filled.GroupWork, localizedLabel("Channel groups", "Kanalgruppen", "Группы канала"), true) {
                             page = "channelgroups"; message = ""
                             channelGroups = backend.channelGroupSummaries(client.id)
                             channelGroupsLoading = true
@@ -7325,9 +7101,9 @@ private fun Ts6ClientActionDialog(
                             }
                         } }
                         item { Text(stringResource(R.string.ui_066), color = TextSecondary, modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 3.dp)) }
-                        item { Ts6ActionRow(Icons.Filled.PersonRemove, localizedLabel("Kick from server", "Vom Server entfernen", "Кикнуть с сервера"), destructive = true) { confirm = "kick"; page = "confirm" } }
-                        item { Ts6ActionRow(Icons.Filled.Block, localizedLabel("Ban from server", "Vom Server sperren", "Забанить на сервере"), destructive = true) { confirm = "ban"; page = "confirm" } }
-                        item { Ts6ActionRow(Icons.Filled.HideImage, localizedLabel("Remove avatar", "Avatar entfernen", "Удалить аватар"), destructive = true) { confirm = "avatar"; page = "confirm" } }
+                        item { ClientActionRow(Icons.Filled.PersonRemove, localizedLabel("Kick from server", "Vom Server entfernen", "Кикнуть с сервера"), destructive = true) { confirm = "kick"; page = "confirm" } }
+                        item { ClientActionRow(Icons.Filled.Block, localizedLabel("Ban from server", "Vom Server sperren", "Забанить на сервере"), destructive = true) { confirm = "ban"; page = "confirm" } }
+                        item { ClientActionRow(Icons.Filled.HideImage, localizedLabel("Remove avatar", "Avatar entfernen", "Удалить аватар"), destructive = true) { confirm = "avatar"; page = "confirm" } }
                     } else if (page == "away" && isSelf) {
                         item {
                             Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -7384,16 +7160,16 @@ private fun Ts6ClientActionDialog(
                         }
                     } else if (page == "info") {
                         if (connectionLoading) item { Text(stringResource(R.string.ui_072), color = GreenAccent, modifier = Modifier.padding(12.dp)) }
-                        item { Ts6StatisticRow(localizedLabel("Packet loss (incoming)", "Paketverlust (eingehend)", "Потеря пакетов (входящие)"), connectionData["connection_packetloss_s2c_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Packet loss (outgoing)", "Paketverlust (ausgehend)", "Потеря пакетов (исходящие)"), connectionData["connection_packetloss_c2s_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Ping", "Ping", "Пинг"), connectionData["connection_ping"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Nickname", "Spitzname", "Никнейм"), connectionData["client_nickname"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Channel ID", "Kanal-ID", "ID канала"), connectionData["client_channel_id"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Idle time", "Inaktivitätszeit", "Время простоя"), connectionData["client_idle_time"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Connected time", "Verbindungsdauer", "Время подключения"), connectionData["client_connected_time"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Bytes received", "Bytes empfangen", "Получено байт"), connectionData["connection_bytes_received_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("Bytes sent", "Bytes gesendet", "Отправлено байт"), connectionData["connection_bytes_sent_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
-                        item { Ts6StatisticRow(localizedLabel("IP address", "IP-Adresse", "IP-адрес"), connectionData["connection_client_ip"]?.toString() ?: localizedLabel("Access denied", "Zugriff verweigert", "Нет доступа")) }
+                        item { ClientStatisticRow(localizedLabel("Packet loss (incoming)", "Paketverlust (eingehend)", "Потеря пакетов (входящие)"), connectionData["connection_packetloss_s2c_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Packet loss (outgoing)", "Paketverlust (ausgehend)", "Потеря пакетов (исходящие)"), connectionData["connection_packetloss_c2s_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Ping", "Ping", "Пинг"), connectionData["connection_ping"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Nickname", "Spitzname", "Никнейм"), connectionData["client_nickname"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Channel ID", "Kanal-ID", "ID канала"), connectionData["client_channel_id"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Idle time", "Inaktivitätszeit", "Время простоя"), connectionData["client_idle_time"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Connected time", "Verbindungsdauer", "Время подключения"), connectionData["client_connected_time"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Bytes received", "Bytes empfangen", "Получено байт"), connectionData["connection_bytes_received_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("Bytes sent", "Bytes gesendet", "Отправлено байт"), connectionData["connection_bytes_sent_total"]?.toString() ?: localizedLabel("Unavailable", "Nicht verfügbar", "Нет данных")) }
+                        item { ClientStatisticRow(localizedLabel("IP address", "IP-Adresse", "IP-адрес"), connectionData["connection_client_ip"]?.toString() ?: localizedLabel("Access denied", "Zugriff verweigert", "Нет доступа")) }
                     } else if (page == "servergroups") {
                         if (serverGroups.isEmpty()) item {
                             Text(stringResource(R.string.ui_078), modifier = Modifier.padding(12.dp), color = TextSecondary)
@@ -7477,7 +7253,7 @@ private fun Ts6ClientActionDialog(
                                     AsyncImage(model = iconFile, contentDescription = null,
                                         modifier = Modifier.size(20.dp))
                                 } else {
-                                    // TS6-style built-in channel roles; custom server icons still take priority.
+                                    // Built-in channel roles; custom server icons still take priority.
                                     val roleLetter = when (group.name.trim().lowercase(java.util.Locale.ROOT)) {
                                         "channel admin" -> "C"
                                         "operator" -> "O"
@@ -7550,7 +7326,7 @@ private fun Ts6ClientActionDialog(
 }
 
 @Composable
-private fun Ts6ActionRow(
+private fun ClientActionRow(
     icon: ImageVector,
     title: String,
     submenu: Boolean = false,
@@ -7612,7 +7388,7 @@ private fun ClientMetaBadge(
     }
     if (availableRoleIcons.isEmpty() && flag.isEmpty() && channelRole == null) return
 
-    // TS6-like single capsule: role icons | country flag.
+    // Member badges: role icons | country flag.
     Surface(
         color = Color(0xFF24303A).copy(alpha = 0.96f),
         shape = RoundedCornerShape(7.dp),
@@ -9028,3 +8804,17 @@ private fun stripTs3BbCode(text: String): String =
         .replace(Regex("""\[/?[a-zA-Z]+(?:=[^\]]+)?\]"""), "")
         .replace(Regex("""<[^>]+>"""), "")
         .trim()
+
+@Composable
+private fun UnreadBadge(count: Int, modifier: Modifier, description: String) {
+    if (count <= 0) return
+    Text(
+        if (count > 99) "99+" else count.toString(),
+        modifier = modifier.defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
+            .background(Color(0xFFCE3449), CircleShape)
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+            .semantics { contentDescription = description },
+        color = Color.White, fontSize = 10.sp, lineHeight = 15.sp,
+        fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false
+    )
+}

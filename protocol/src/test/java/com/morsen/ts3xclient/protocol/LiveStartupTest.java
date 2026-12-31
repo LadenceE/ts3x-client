@@ -46,7 +46,7 @@ public class LiveStartupTest {
             assertTrue(tasks.awaitInitialization(100));
             assertNotNull("Name comes from initserver, without serverinfo or delays", name.get());
             assertFalse(name.get().trim().isEmpty());
-            System.out.println("PASS " + System.getProperty("ts3x.test.generation") + " metadataReadyMs="
+            System.out.println("PASS TS3 metadataReadyMs="
                     + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         } finally {
             tasks.stop();
@@ -106,7 +106,7 @@ public class LiveStartupTest {
             assertTrue("Quiet transport still exchanges keepalives",socket.getLastResponseAgeMillis()<2000);
             assertEquals(1,lost.getCount());
             assertNotNull(socket.getClientInfo(socket.getClientId()));
-            System.out.println("PASS "+System.getProperty("ts3x.test.generation")+" handshakeMs="+handshakeMs
+            System.out.println("PASS TS3 handshakeMs="+handshakeMs
                     +" readySchedulingMs="+readyMs+" delayedSubscriptionMs="+totalMs+" idleMs="+socket.getLastResponseAgeMillis());
         }finally{
             tasks.stop();socket.timer.shutdownNow();
