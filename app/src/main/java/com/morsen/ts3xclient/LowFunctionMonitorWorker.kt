@@ -114,7 +114,8 @@ class LowFunctionMonitorWorker(
             port = profile.port,
             nickname = regularNickname,
             password = profile.password,
-            persistNickname = false
+            persistNickname = false,
+            identityUid = profile.identityUid
         )
 
         if (result.isFailure || !backend.connected) {

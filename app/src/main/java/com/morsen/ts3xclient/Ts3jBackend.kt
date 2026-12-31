@@ -13,7 +13,6 @@ import com.morsen.ts3xclient.protocol.TeamSpeakIdentity
 import com.morsen.ts3xclient.protocol.TeamSpeakDisconnect
 import com.morsen.ts3xclient.protocol.TeamSpeakSessionTasks
 import com.morsen.ts3xclient.protocol.TeamSpeakCredentials
-import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.PrintStream
 import java.io.File
@@ -21,7 +20,6 @@ import java.io.ByteArrayOutputStream
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
-import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CompletableFuture
@@ -114,10 +112,11 @@ data class IdentityInfo(
     val clientUid: String = "",
     val publicKey: String = "",
     val securityLevel: Int? = null,
-    val exportedIdentity: String = "",
     val loadError: String? = null,
     val backupAvailable: Boolean = false
-)
+) {
+    override fun toString(): String = "IdentityInfo(saved=$saved, backupAvailable=$backupAvailable)"
+}
 
 class Ts3jBackend(
     context: Context,
@@ -147,7 +146,10 @@ class Ts3jBackend(
     private fun avatarMetadataStamp(client: BackendClient) =
         AvatarMetadataStamp(client.uniqueId, client.avatarHash, client.accountAvatarUrl)
     private val lastSuccessfulProbeMs = AtomicLong(android.os.SystemClock.elapsedRealtime())
-    private val prefs = appContext.getSharedPreferences("ts3j_identity", Context.MODE_PRIVATE)
+    private val identities = IdentityRepository(appContext)
+    @Volatile private var boundIdentityUid = ""
+    @Volatile private var chatIdentityKey = ""
+    val sessionIdentityUid: String get() = if (connected) boundIdentityUid else ""
     private val chatHistory = ChatHistoryStore(appContext)
     private val chatSessionId = java.util.UUID.randomUUID().toString()
     @Volatile private var chatListener: ((String) -> Unit)? = null
@@ -160,14 +162,8 @@ class Ts3jBackend(
         if (key != null && connected) chatHistory.markRead(chatServerKey(), key)
     }
     private fun chatServerKey(): String {
-        // The persisted identity is stable throughout a connection. Avoid using an
-        // asynchronously discovered UID, which could change the history key mid-session.
-        val identity = prefs.getString("identity_export", null)?.let { value ->
-                java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(value.toByteArray(Charsets.UTF_8))
-                    .take(12).joinToString("") { "%02x".format(it) }
-            } ?: observedClientUid?.takeIf { it.isNotBlank() } ?: "local"
-        return "${connectedHost.trim().lowercase(java.util.Locale.ROOT)}:$connectedPort/$identity"
+        // Preserve v0.12.0's history key, with the exact identity used by this session.
+        return "${connectedHost.trim().lowercase(java.util.Locale.ROOT)}:$connectedPort/$chatIdentityKey"
     }
     fun chatMessages(key: String): List<BackendChatMessage> =
         if (connected) chatHistory.list(chatServerKey(), key) else emptyList()
@@ -358,16 +354,10 @@ class Ts3jBackend(
         private set
 
     @Volatile
-    private var observedClientUid: String? = null
-
-    @Volatile
     private var observedServerInfo = BackendServerInfo()
 
     private val socketClassName =
         "com.github.manevolent.ts3j.protocol.socket.client.LocalTeamspeakClientSocket"
-
-    private val identityClassName =
-        "com.github.manevolent.ts3j.identity.LocalIdentity"
 
     @Synchronized
     fun connect(
@@ -375,7 +365,8 @@ class Ts3jBackend(
         port: Int,
         nickname: String,
         password: String,
-        persistNickname: Boolean = true
+        persistNickname: Boolean = true,
+        identityUid: String = ""
     ): Result<Unit> =
         runCatching {
             sessionTasks.stop()
@@ -398,7 +389,6 @@ class Ts3jBackend(
             clearEventLog()
             ownClientId = -1
             currentChannelId = null
-            observedClientUid = null
             observedServerInfo = BackendServerInfo()
             serverProtocolRef.set(ServerProtocolProfile.unknown())
             disconnectNotice = java.util.concurrent.CountDownLatch(1)
@@ -408,7 +398,6 @@ class Ts3jBackend(
 
             status = "Loading ts3j…"
             val socketClass = Class.forName(socketClassName)
-            val identityClass = Class.forName(identityClassName)
 
             val socket = socketClass.getDeclaredConstructor().newInstance()
             socketRef.set(socket)
@@ -447,7 +436,12 @@ class Ts3jBackend(
 
             phase("identity.begin")
             status = "Loading TeamSpeak identity…"
-            val identity = loadOrCreateIdentity(identityClass)
+            val entry = identities.forConnection(identityUid)
+            val identity = entry.identity
+            boundIdentityUid = entry.uid
+            chatIdentityKey = MessageDigest.getInstance("SHA-256")
+                .digest(entry.exported.toByteArray(Charsets.UTF_8))
+                .take(12).joinToString("") { "%02x".format(it) }
 
             socket.javaClass.getMethod(
                 "setIdentity",
@@ -522,9 +516,6 @@ class Ts3jBackend(
             selfAwayMessage = ""
             ownClientId = invokeNoArgNumber(socket, "getClientId")?.toInt() ?: -1
             currentChannelId = clientCache[ownClientId]?.channelId
-            observedClientUid = clientCache[ownClientId]
-                ?.uniqueId
-                ?.takeIf { it.isNotBlank() }
 
             // Only the authenticated transport is required to enter the existing UI.
             // Large subscriptions and avatar uploads continue independently.
@@ -723,7 +714,6 @@ class Ts3jBackend(
         connected = false
         ownClientId = -1
         currentChannelId = null
-        observedClientUid = null
         channelCache.clear()
         clientCache.clear()
         clearSessionGroupMetadata()
@@ -2983,138 +2973,42 @@ class Ts3jBackend(
             Log.e(TAG, status, rootThrowable(it))
         }
 
-    /**
-     * Inspect the currently persisted TeamSpeak identity without changing it.
-     * The exported identity is a credential and must be treated as secret.
-     */
-    fun identityInfo(): IdentityInfo {
-        val exported = prefs.getString(KEY_IDENTITY, null)
-        val backup = !prefs.getString(KEY_IDENTITY_BACKUP, null).isNullOrBlank()
+    fun identityUids(): List<String> = runCatching { identities.uids() }.getOrDefault(emptyList())
 
-        if (exported.isNullOrBlank()) {
-            return IdentityInfo(
-                saved = false,
-                clientUid = observedClientUid.orEmpty(),
-                backupAvailable = backup
-            )
+    fun defaultIdentityUid(): String = runCatching { identities.defaultUid() }.getOrDefault("")
+
+    fun identityInfo(): IdentityInfo =
+        runCatching { identities.info(sessionIdentityUid) }.getOrElse {
+            IdentityInfo(saved = false, loadError = "无法读取身份，请解锁设备并检查存储空间。")
         }
 
-        return runCatching {
-            val identityClass = Class.forName(identityClassName)
-            val identity = readIdentityExport(identityClass, exported)
-            describeIdentity(identity, exported, backup)
-        }.getOrElse { error ->
-            IdentityInfo(
-                saved = true,
-                clientUid = observedClientUid.orEmpty(),
-                exportedIdentity = exported,
-                loadError = rootMessage(error),
-                backupAvailable = backup
-            )
-        }
-    }
+    fun exportIdentity(): String? = runCatching { identities.export(sessionIdentityUid) }.getOrNull()
 
-    fun exportIdentity(): String? =
-        prefs.getString(KEY_IDENTITY, null)?.takeIf { it.isNotBlank() }
+    @Synchronized
+    private fun changeIdentity(success: String, action: () -> IdentityInfo): Result<IdentityInfo> =
+        runCatching {
+            check(!connected) { "Disconnect before changing TeamSpeak identity" }
+            action()
+        }.onSuccess {
+            status = success
+        }.onFailure {
+            status = it.message ?: "Cannot change TeamSpeak identity."
+        }
+
+    fun selectIdentity(uid: String): Result<IdentityInfo> =
+        changeIdentity("Default identity selected") { identities.select(uid) }
 
     fun importIdentity(exported: String): Result<IdentityInfo> =
-        runCatching {
-            check(!connected) {
-                "Disconnect before changing TeamSpeak identity"
-            }
-
-            val trimmed = exported.trim()
-            check(trimmed.isNotBlank()) {
-                "Identity export is empty"
-            }
-
-            val identityClass = Class.forName(identityClassName)
-            val identity = readIdentityExport(identityClass, trimmed)
-
-            val canonical = exportIdentityObject(identity)
-            verifyIdentityRoundTrip(identityClass, canonical)
-
-            persistIdentity(canonical, backupCurrent = true)
-            status = "Identity imported and saved"
-
-            describeIdentity(identity, canonical, backupAvailable = true)
-        }.onFailure {
-            status = "Identity import error: ${rootMessage(it)}"
-            Log.e(TAG, status, rootThrowable(it))
-        }
+        changeIdentity("Identity imported and saved") { identities.importIdentity(exported) }
 
     fun generateNewIdentity(securityLevel: Int): Result<IdentityInfo> =
-        runCatching {
-            check(!connected) {
-                "Disconnect before generating a new TeamSpeak identity"
-            }
-
-            val level = securityLevel.coerceIn(0, 30)
-            val identityClass = Class.forName(identityClassName)
-            val generate = identityClass.getMethod(
-                "generateNew",
-                Int::class.javaPrimitiveType
-            )
-
-            status = "Generating TeamSpeak identity…"
-            val identity: Any = generate.invoke(null, level)
-                ?: error("LocalIdentity.generateNew() returned null")
-            val exported = exportIdentityObject(identity)
-
-            verifyIdentityRoundTrip(identityClass, exported)
-            persistIdentity(exported, backupCurrent = true)
-
-            status = "New identity generated and saved"
-
-            describeIdentity(identity, exported, backupAvailable = true)
-        }.onFailure {
-            status = "Identity generation error: ${rootMessage(it)}"
-            Log.e(TAG, status, rootThrowable(it))
-        }
+        changeIdentity("New identity generated and saved") { identities.generateIdentity(securityLevel) }
 
     fun restoreIdentityBackup(): Result<IdentityInfo> =
-        runCatching {
-            check(!connected) {
-                "Disconnect before restoring TeamSpeak identity"
-            }
-
-            val backup = prefs.getString(KEY_IDENTITY_BACKUP, null)
-                ?.takeIf { it.isNotBlank() }
-                ?: error("No identity backup is available")
-
-            val identityClass = Class.forName(identityClassName)
-            val identity = readIdentityExport(identityClass, backup)
-            val canonical = exportIdentityObject(identity)
-            verifyIdentityRoundTrip(identityClass, canonical)
-
-            val current = prefs.getString(KEY_IDENTITY, null)
-            val editor = prefs.edit()
-                .putString(KEY_IDENTITY, canonical)
-
-            if (!current.isNullOrBlank() && current != canonical) {
-                editor.putString(KEY_IDENTITY_BACKUP, current)
-            }
-
-            check(editor.commit()) {
-                "Could not persist restored identity"
-            }
-
-            status = "Identity backup restored"
-
-            describeIdentity(
-                identity,
-                canonical,
-                backupAvailable = !current.isNullOrBlank()
-            )
-        }.onFailure {
-            status = "Identity restore error: ${rootMessage(it)}"
-            Log.e(TAG, status, rootThrowable(it))
-        }
-
+        changeIdentity("Identity backup restored") { identities.restore() }
 
     fun diagnostics(): String {
         val socket = socketRef.get()
-        val savedIdentity = prefs.getString(KEY_IDENTITY, null)
         val events = synchronized(eventLogLock) { recentEvents.toList() }
 
         return buildString {
@@ -6306,9 +6200,6 @@ class Ts3jBackend(
             selfAwayState = isAway
             selfAwayMessage = awayMessage
             currentChannelId = channelId
-            if (uniqueId.isNotBlank()) {
-                observedClientUid = uniqueId
-            }
         }
     }
 
@@ -6377,233 +6268,6 @@ class Ts3jBackend(
             "$callbackName(${event.javaClass.simpleName}): $useful"
         }
     }
-
-    /**
-     * Load the persisted identity. A corrupt/unreadable identity is NEVER
-     * silently deleted, because doing so would generate a new TeamSpeak UID and
-     * lose server-side permissions tied to the old identity.
-     */
-    private fun loadOrCreateIdentity(identityClass: Class<*>): Any {
-        val saved = prefs.getString(KEY_IDENTITY, null)
-
-        if (!saved.isNullOrBlank()) {
-            return runCatching {
-                readIdentityExport(identityClass, saved)
-            }.getOrElse { error ->
-                error(
-                    "Stored TeamSpeak identity could not be loaded. " +
-                        "It was preserved; use Settings > Identity to import, " +
-                        "restore backup, or explicitly generate a new identity. " +
-                        "Cause: ${rootMessage(error)}"
-                )
-            }
-        }
-
-        // First launch only: create one identity, verify that its export can be
-        // loaded again, and synchronously persist it BEFORE connecting.
-        status = "Generating first TeamSpeak identity…"
-
-        val generate = identityClass.getMethod(
-            "generateNew",
-            Int::class.javaPrimitiveType
-        )
-
-        val identity: Any = generate.invoke(
-            null,
-            DEFAULT_IDENTITY_SECURITY_LEVEL
-        ) ?: error("LocalIdentity.generateNew() returned null")
-
-        val exported = exportIdentityObject(identity)
-
-        verifyIdentityRoundTrip(identityClass, exported)
-        persistIdentity(exported, backupCurrent = false)
-
-
-        return identity
-    }
-
-    private fun readIdentityExport(
-        identityClass: Class<*>,
-        exported: String
-    ): Any {
-        val readMethod = identityClass.getMethod(
-            "read",
-            java.io.InputStream::class.java
-        )
-
-        val identity: Any = readMethod.invoke(
-            null,
-            ByteArrayInputStream(
-                exported.toByteArray(StandardCharsets.UTF_8)
-            )
-        ) ?: error("LocalIdentity.read() returned null")
-
-        return identity
-    }
-
-    private fun exportIdentityObject(identity: Any): String {
-        val export = identity.javaClass.getMethod("export")
-        return (export.invoke(identity) as? String)
-            ?.takeIf { it.isNotBlank() }
-            ?: error("LocalIdentity.export() returned no data")
-    }
-
-    private fun verifyIdentityRoundTrip(
-        identityClass: Class<*>,
-        exported: String
-    ) {
-        val restored = readIdentityExport(identityClass, exported)
-        val restoredExport = exportIdentityObject(restored)
-
-        check(restoredExport.isNotBlank()) {
-            "Identity round-trip verification failed"
-        }
-
-        val originalPublic = identityString(
-            restored,
-            "getPublicKeyString",
-            "getPublicKey"
-        )
-
-        check(
-            originalPublic == null || originalPublic.isNotBlank()
-        ) {
-            "Identity public key verification failed"
-        }
-    }
-
-    private fun persistIdentity(
-        exported: String,
-        backupCurrent: Boolean
-    ) {
-        val current = prefs.getString(KEY_IDENTITY, null)
-        val editor = prefs.edit()
-
-        if (
-            backupCurrent &&
-            !current.isNullOrBlank() &&
-            current != exported
-        ) {
-            editor.putString(KEY_IDENTITY_BACKUP, current)
-        }
-
-        editor.putString(KEY_IDENTITY, exported)
-
-        check(editor.commit()) {
-            "Could not persist TeamSpeak identity"
-        }
-    }
-
-    private fun describeIdentity(
-        identity: Any,
-        exported: String,
-        backupAvailable: Boolean
-    ): IdentityInfo {
-        val publicKey = identityString(
-            identity,
-            "getPublicKeyString",
-            "getPublicKey"
-        ).orEmpty()
-
-        val localUid = identityString(
-            identity,
-            "getUid",
-            "getUID",
-            "getClientUid",
-            "getClientUID",
-            "getUniqueIdentifier"
-        )?.takeIf { it.isNotBlank() }
-            ?: observedClientUid.orEmpty()
-        val uid = if (connected) observedClientUid?.takeIf { it.isNotBlank() } ?: localUid else localUid
-
-        val security = identityNumber(
-            identity,
-            "getSecurityLevel",
-            "getLevel"
-        )?.toInt()
-
-        return IdentityInfo(
-            saved = true,
-            clientUid = uid,
-            publicKey = publicKey,
-            securityLevel = security,
-            exportedIdentity = exported,
-            loadError = null,
-            backupAvailable = backupAvailable
-        )
-    }
-
-    private fun identityString(
-        target: Any,
-        vararg names: String
-    ): String? {
-        names.forEach { name ->
-            val method = target.javaClass.methods.firstOrNull {
-                it.name.equals(name, ignoreCase = true) &&
-                    it.parameterTypes.isEmpty()
-            } ?: return@forEach
-
-            val value = runCatching { method.invoke(target) }.getOrNull()
-                ?: return@forEach
-
-            val text =
-                when (value) {
-                    is String ->
-                        value
-
-                    else -> {
-                        // ts3j Identity.getUid() returns a Uid object. Its inherited
-                        // Object.toString() produces "...Uid@xxxx", not the Base64
-                        // TeamSpeak unique identifier required by avatar file naming.
-                        val toBase64 =
-                            value.javaClass.methods.firstOrNull {
-                                it.name.equals(
-                                    "toBase64",
-                                    ignoreCase = true
-                                ) &&
-                                    it.parameterTypes.isEmpty() &&
-                                    it.returnType == String::class.java
-                            }
-
-                        if (toBase64 != null) {
-                            runCatching {
-                                toBase64.invoke(value) as? String
-                            }.getOrNull()
-                                ?: value.toString()
-                        } else {
-                            value.toString()
-                        }
-                    }
-                }
-                    .trim()
-
-            if (text.isNotBlank()) {
-                return text
-            }
-        }
-
-        return null
-    }
-
-    private fun identityNumber(
-        target: Any,
-        vararg names: String
-    ): Number? {
-        names.forEach { name ->
-            val method = target.javaClass.methods.firstOrNull {
-                it.name.equals(name, ignoreCase = true) &&
-                    it.parameterTypes.isEmpty()
-            } ?: return@forEach
-
-            val value = runCatching { method.invoke(target) }.getOrNull()
-            if (value is Number) {
-                return value
-            }
-        }
-
-        return null
-    }
-
 
     private fun invokeIfPresent(
         target: Any,
@@ -6728,9 +6392,6 @@ class Ts3jBackend(
                 "virtualserver_max_download_total_bandwidth",
                 "virtualserver_max_upload_total_bandwidth"
             )
-        private const val KEY_IDENTITY = "identity_export"
-        private const val KEY_IDENTITY_BACKUP = "identity_export_backup"
-        private const val DEFAULT_IDENTITY_SECURITY_LEVEL = 10
         private const val MAX_EVENT_LOG = 80
     }
 }

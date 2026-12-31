@@ -20,8 +20,12 @@ data class SavedServerProfile(
     val port: Int = 9987,
     val password: String = "",
     val monitorEnabled: Boolean = false,
-    val monitoredChannelIds: Set<Long> = emptySet()
+    val monitoredChannelIds: Set<Long> = emptySet(),
+    val identityUid: String = "",
+    val lastChannelId: Long? = null
 ) {
+    override fun toString(): String = "SavedServerProfile(id=$id)"
+
     val displayName: String
         get() = name.trim().ifBlank {
             serverName.trim().ifBlank { host }
@@ -61,147 +65,127 @@ data class SavedServerProfile(
         }
 }
 
-class ServerProfileStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(
-        "teamspeak_saved_servers",
-        Context.MODE_PRIVATE
+class ServerProfileStore internal constructor(private val storage: CredentialStorage) {
+    constructor(context: Context) : this(
+        EncryptedPreferences(context, "teamspeak_saved_servers", LEGACY_PROFILES)
     )
 
-    @Synchronized
-    fun list(): List<SavedServerProfile> {
-        val raw = prefs.getString(KEY_PROFILES, null) ?: return emptyList()
+    @Volatile var lastError: String? = null
+        private set
 
-        return runCatching {
-            val array = JSONArray(raw)
-
-            buildList {
-                for (i in 0 until array.length()) {
-                    val obj = array.getJSONObject(i)
-
-                    val ids = linkedSetOf<Long>()
-                    val channels = obj.optJSONArray("monitorChannels")
-
-                    if (channels != null) {
-                        for (j in 0 until channels.length()) {
-                            channels.optLong(j)
-                                .takeIf { it > 0L }
-                                ?.let(ids::add)
-                        }
-                    }
-
-                    val host = obj.optString("host").trim()
-                    if (host.isBlank()) continue
-
-                    add(
-                        SavedServerProfile(
-                            id = obj.optString("id").ifBlank {
-                                UUID.randomUUID().toString()
-                            },
-
-                            name = obj.optString("nameOverride"),
-                            serverName = obj.optString("serverName").ifBlank {
-                                // Migration from the previous single-name model.
-                                obj.optString("name")
-                            },
-
-                            host = host,
-                            port = obj.optInt("port", 9987),
-                            password = obj.optString("password"),
-                            monitorEnabled = obj.optBoolean(
-                                "monitorEnabled",
-                                false
-                            ),
-                            monitoredChannelIds = ids
-                        )
-                    )
-                }
-            }
-        }.getOrElse {
+    fun list(): List<SavedServerProfile> = synchronized(lock) {
+        try {
+            load().also { lastError = null }
+        } catch (_: Exception) {
+            lastError = READ_FAILED
             emptyList()
         }
     }
 
-    @Synchronized
-    fun get(id: String): SavedServerProfile? =
-        list().firstOrNull { it.id == id }
+    fun get(id: String): SavedServerProfile? = list().firstOrNull { it.id == id }
 
-    @Synchronized
-    fun upsert(profile: SavedServerProfile) {
-        val items = list().toMutableList()
+    fun upsert(profile: SavedServerProfile): Boolean = edit { items ->
         val index = items.indexOfFirst { it.id == profile.id }
+        if (index >= 0) items[index] = profile else items.add(profile)
+    }
 
-        if (index >= 0) {
-            items[index] = profile
-        } else {
-            items += profile
+    fun updateServerName(id: String, serverName: String): Boolean =
+        update(id) { if (serverName.isBlank()) it else it.copy(serverName = serverName.trim()) }
+
+    fun rememberIdentity(id: String, uid: String): Boolean =
+        update(id) { if (uid.isBlank()) it else it.copy(identityUid = uid) }
+
+    fun rememberChannel(id: String, channelId: Long): Boolean =
+        update(id) { if (channelId <= 0) it else it.copy(lastChannelId = channelId) }
+
+    fun reorder(orderedIds: List<String>): Boolean = edit { items ->
+        val priorities = orderedIds.withIndex().associate { it.value to it.index }
+        items.sortBy { priorities[it.id] ?: Int.MAX_VALUE }
+    }
+
+    fun delete(id: String): Boolean = edit { items -> items.removeAll { it.id == id } }
+
+    private fun update(id: String, change: (SavedServerProfile) -> SavedServerProfile): Boolean =
+        edit { items ->
+            val index = items.indexOfFirst { it.id == id }
+            if (index >= 0) items[index] = change(items[index])
         }
 
-        save(items)
+    private fun edit(change: (MutableList<SavedServerProfile>) -> Unit): Boolean = synchronized(lock) {
+        // Never turn a failed read into a successful replacement with an empty list.
+        val current = try {
+            load()
+        } catch (_: Exception) {
+            lastError = READ_FAILED
+            return@synchronized false
+        }
+        try {
+            val items = current.toMutableList()
+            change(items)
+            if (items != current) save(items)
+            lastError = null
+            true
+        } catch (_: Exception) {
+            lastError = "无法保存收藏，请解锁设备并检查存储空间。"
+            false
+        }
     }
 
-    @Synchronized
-    fun updateServerName(
-        id: String,
-        serverName: String
-    ) {
-        val normalized = serverName.trim()
-        if (normalized.isBlank()) return
-
-        val items = list().toMutableList()
-        val index = items.indexOfFirst { it.id == id }
-        if (index < 0) return
-
-        if (items[index].serverName == normalized) return
-
-        items[index] = items[index].copy(serverName = normalized)
-        save(items)
-    }
-
-    @Synchronized
-    fun reorder(orderedIds: List<String>) {
-        val profiles = list()
-        val priorities = orderedIds.withIndex().associate { it.value to it.index }
-        save(profiles.sortedWith(compareBy { priorities[it.id] ?: Int.MAX_VALUE }))
-    }
-
-    @Synchronized
-    fun delete(id: String) {
-        save(list().filterNot { it.id == id })
+    private fun load(): List<SavedServerProfile> {
+        val encrypted = storage.read()
+        val raw = encrypted ?: storage.legacy(LEGACY_PROFILES) ?: return emptyList()
+        val array = JSONArray(raw)
+        val items = List(array.length()) { i ->
+            val obj = array.getJSONObject(i)
+            val channels = obj.optJSONArray("monitorChannels")
+            val ids = buildSet<Long> {
+                if (channels != null) for (j in 0 until channels.length()) {
+                    val channelId = channels.optLong(j)
+                    if (channelId > 0L) add(channelId)
+                }
+            }
+            val host = obj.getString("host").trim()
+            check(host.isNotEmpty())
+            SavedServerProfile(
+                id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                name = obj.optString("nameOverride"),
+                serverName = obj.optString("serverName").ifBlank { obj.optString("name") },
+                host = host,
+                port = obj.optInt("port", 9987),
+                password = obj.optString("password"),
+                monitorEnabled = obj.optBoolean("monitorEnabled", false),
+                monitoredChannelIds = ids,
+                identityUid = obj.optString("identityUid"),
+                lastChannelId = obj.optLong("lastChannelId").takeIf { it > 0L }
+            )
+        }
+        if (encrypted == null) save(items)
+        return items
     }
 
     private fun save(items: List<SavedServerProfile>) {
         val array = JSONArray()
-
         items.forEach { profile ->
-            array.put(
-                JSONObject().apply {
-                    put("id", profile.id)
-                    put("nameOverride", profile.name)
-                    put("serverName", profile.serverName)
-                    put("name", profile.serverName)
-                    put("host", profile.host)
-                    put("port", profile.port)
-                    put("password", profile.password)
-                    put("monitorEnabled", profile.monitorEnabled)
-
-                    put(
-                        "monitorChannels",
-                        JSONArray().apply {
-                            profile.monitoredChannelIds
-                                .sorted()
-                                .forEach { put(it) }
-                        }
-                    )
-                }
-            )
+            array.put(JSONObject().apply {
+                put("id", profile.id)
+                put("nameOverride", profile.name)
+                put("serverName", profile.serverName)
+                put("host", profile.host)
+                put("port", profile.port)
+                put("password", profile.password)
+                put("monitorEnabled", profile.monitorEnabled)
+                put("monitorChannels", JSONArray(profile.monitoredChannelIds.sorted()))
+                put("identityUid", profile.identityUid)
+                profile.lastChannelId?.let { put("lastChannelId", it) }
+            })
         }
-
-        prefs.edit()
-            .putString(KEY_PROFILES, array.toString())
-            .commit()
+        storage.write(array.toString())
     }
 
-    companion object {
-        private const val KEY_PROFILES = "profiles_json"
+    private companion object {
+        // Monitoring and the activity may access the same profiles simultaneously.
+        val lock = Any()
+        const val LEGACY_PROFILES = "profiles_json"
+        const val READ_FAILED = "无法读取收藏，已保留原数据。请解锁设备并检查存储空间。"
     }
 }
