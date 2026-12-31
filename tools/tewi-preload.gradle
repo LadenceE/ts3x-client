@@ -1,8 +1,10 @@
-// Optional cache for two slow Maven Central artifacts on Tewi. No version overrides.
+// Optional cache for slow Maven Central artifacts on Tewi. No version overrides.
 // Only exact metadata and binaries previously verified on the host may be used.
 beforeSettings { settings ->
     def root = new File(gradle.gradleUserHomeDir, 'tewi-preload')
     def checksums = [
+        'org/codehaus/groovy/groovy/3.0.21/groovy-3.0.21.pom': 'b8e9e8a5e2462d2fcc146ce41da96079b8931e70db3eab9d59d689863d096b17',
+        'org/codehaus/groovy/groovy/3.0.21/groovy-3.0.21.jar': '5cf3730c0c2c15c293f7750dd7114ed27a671fc940165bbae0378a281f5b2d5e',
         'org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.pom': '5f47acac9808ce09227323c51fb0d2301b1a985bfb8fb8eefdfd3c0dd9825a0c',
         'org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.jar': '12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa',
         'io/github/webrtc-sdk/android/150.7871.01/android-150.7871.01.pom': 'b740a6bec98f078892a70ee502404eb7b437feb0ef4a7fa74b4561ae25db553c',
@@ -18,6 +20,7 @@ beforeSettings { settings ->
         url = root.toURI()
         metadataSources { mavenPom() }
         content {
+            includeVersion('org.codehaus.groovy', 'groovy', '3.0.21')
             includeVersion('org.bouncycastle', 'bcprov-jdk18on', '1.87')
             includeVersion('io.github.webrtc-sdk', 'android', '150.7871.01')
         }

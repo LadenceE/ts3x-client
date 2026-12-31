@@ -15,7 +15,7 @@
 
 ## 在 Tewi 构建
 
-在 PowerShell 中进入 `G:\06_Projects\Code\ts3x-client`。已配置的路径为 `E:\AndroidSDK` 和 `E:\GradleCache`。使用系统已有 JDK 17、Git 和仓库的 Gradle Wrapper 8.9，SDK Platform 35、Build Tools 34.0.0、Platform-Tools 37.0.3。脚本只在运行时设置环境变量，默认开启上游支持的 Google Maven Central 镜像。若专用缓存中存在两个预取依赖且 SHA-256 一致，会直接读取它们。没有该缓存时仍使用声明的网络仓库。
+在 PowerShell 中进入 `G:\06_Projects\Code\ts3x-client`。已配置的路径为 `E:\AndroidSDK` 和 `E:\GradleCache`。使用系统已有 JDK 17、Git 和仓库的 Gradle Wrapper 8.9，SDK Platform 35、Build Tools 34.0.0、Platform-Tools 37.0.3。脚本只在运行时设置环境变量，默认开启上游支持的 Google Maven Central 镜像。若专用缓存中存在三项预取依赖（Groovy、WebRTC、Bouncy Castle）且 SHA-256 一致，会直接读取它们。没有该缓存时仍使用声明的网络仓库。
 
 ```powershell
 Set-Location 'G:\06_Projects\Code\ts3x-client'
