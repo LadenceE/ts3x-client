@@ -1,3 +1,9 @@
+# Tewi Voice
+
+这是基于 TS3X Client v0.12.0 的独立 Android 版本。安装、身份管理、构建及签名说明见 [TEWI.md](TEWI.md)，真机验证见 [DEVICE-CHECKS.md](DEVICE-CHECKS.md)。下方为上游说明，包名、版本号、默认设置和发布流程以本分支说明为准。
+
+---
+
 # TS3X Client
 
 An Android voice client for **TeamSpeak 3 and TeamSpeak 6** servers, built with Jetpack Compose.
