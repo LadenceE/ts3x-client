@@ -576,8 +576,7 @@ private fun importSharedServerInvite(
             )
         }
 
-    profileStore.upsert(merged)
-    return merged
+    return merged.takeIf { profileStore.upsert(it) }
 }
 
 private fun shareServerProfile(
@@ -896,7 +895,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
     // This is a user-action event, not a dialog to restore on the next app launch.
     var monitoringBackgroundPrompt by remember { mutableStateOf(false) }
     var inviteLinkDialogOpen by rememberSaveable { mutableStateOf(false) }
-    var inviteLinkText by rememberSaveable { mutableStateOf("") }
+    var inviteLinkText by remember { mutableStateOf("") }
     var inviteLinkError by remember { mutableStateOf<String?>(null) }
     var sharingInvite by remember { mutableStateOf<SavedServerProfile?>(null) }
     var inviteResolving by remember { mutableStateOf(false) }
@@ -917,7 +916,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
     }
 
     var deleteServer by remember { mutableStateOf<SavedServerProfile?>(null) }
-    var currentProfileId by remember { mutableStateOf<String?>(null) }
+    var currentProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     var serverIconGeneration by remember { mutableIntStateOf(0) }
 
     var monitoringIntervalMinutes by remember {
@@ -926,17 +925,11 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         )
     }
 
-    // Prevent an automatic metadata probe from racing a Full connection.
-    var metadataProbeProfileId by remember {
-        mutableStateOf<String?>(null)
-    }
-
     var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("9987") }
     var nickname by remember { mutableStateOf(backend.savedNickname()) }
-    var password by remember { mutableStateOf("") }
 
-    var status by remember { mutableStateOf("Ready") }
+    var status by remember { mutableStateOf(profileStore.lastError ?: "Ready") }
     var connectionFailureDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
     var connecting by remember { mutableStateOf(false) }
     var disconnecting by remember { mutableStateOf(false) }
@@ -1427,6 +1420,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
             return
         }
 
+        val joinProfile = currentProfileId
         joiningChannelId = channel.id
 
         scope.launch {
@@ -1452,8 +1446,14 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                     backend.currentChannelId ==
                         channel.id
                 ) {
-                    selectedChannelId =
-                        channel.id
+                    selectedChannelId = channel.id
+                    if (joinProfile != null && joinProfile == currentProfileId && backend.connected) {
+                        if (profileStore.rememberChannel(joinProfile, channel.id)) {
+                            serverProfiles = profileStore.list()
+                        } else {
+                            status = profileStore.lastError ?: "已加入，未能记录上次频道。"
+                        }
+                    }
                 } else if (
                     result.isFailure
                 ) {
@@ -1602,7 +1602,10 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         val moved = items.removeAt(from)
         items.add(to, moved)
         serverProfiles = items
-        profileStore.reorder(items.map { it.id })
+        if (!profileStore.reorder(items.map { it.id })) {
+            status = profileStore.lastError ?: "收藏排序未保存"
+            serverProfiles = profileStore.list()
+        }
     }
 
     fun refreshProfiles(): List<SavedServerProfile> {
@@ -1634,77 +1637,14 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         }
     }
 
-    fun probeServerName(profile: SavedServerProfile) {
-        // A manually chosen name is presentation-only and must not open a connection.
-        if (profile.name.isNotBlank() || profile.serverName.isNotBlank()) {
-            status = "Server saved: ${profile.displayName}"
-            refreshProfiles()
-            return
-        }
-        if (metadataProbeProfileId == profile.id) return
-        metadataProbeProfileId = profile.id
-        scope.launch {
-            status = "Reading server name from ${profile.host}…"
-            FullFunctionRuntime.active = true
-            try {
-                withContext(Dispatchers.IO) {
-                    LowFunctionMonitorWorker.awaitIdle()
-                    val probe = Ts3jBackend(context, enableAudio = false, metadataOnly = true)
-                    try {
-                        probe.connect(profile.host, profile.port, backend.savedNickname(),
-                            profile.password, persistNickname = false).getOrThrow()
-                        suspend fun publishName() {
-                            probe.serverName()?.let { name ->
-                                profileStore.updateServerName(profile.id, name)
-                                withContext(Dispatchers.Main) { refreshProfiles() }
-                            }
-                        }
-                        publishName()
-                        // initserver usually contains both fields. Request missing values
-                        // only; never subscribe to hundreds of users for a list entry.
-                        val info = probe.serverInfo()
-                        if (info.name.isBlank() || info.iconId == null) {
-                            probe.refreshServerInfo()
-                            publishName()
-                        }
-                        if (cacheCurrentServerIcon(context, probe, profile.host, profile.port)) {
-                            withContext(Dispatchers.Main) { serverIconGeneration++ }
-                        }
-                    } finally {
-                        probe.disconnect()
-                    }
-                }
-                status = profileStore.get(profile.id)?.displayName
-                    ?.let { "Server saved: $it" } ?: "Server saved"
-            } catch (error: Exception) {
-                currentCoroutineContext().ensureActive()
-                Log.w("TS3X_SERVER_ICON", "Server metadata deferred", error)
-                status = "Server saved: ${profile.displayName}"
-            } finally {
-                FullFunctionRuntime.active = backend.connected || connecting
-                metadataProbeProfileId = null
-                refreshProfiles()
-                LowFunctionMonitorWorker.sync(context)
-            }
-        }
-    }
-
     fun connectSavedServer(profile: SavedServerProfile) {
-        if (
-            connecting ||
-            disconnecting ||
-            metadataProbeProfileId == profile.id
-        ) {
-            return
-        }
+        if (connecting || disconnecting || backend.connected) return
 
         currentProfileId = profile.id
         host = profile.host
         port = profile.port.toString()
 
-        // Identity + nickname are GLOBAL application settings.
         nickname = backend.savedNickname()
-        password = profile.password
 
         connecting = true
         connectionFailureDialog = null
@@ -1722,7 +1662,8 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                     port = profile.port,
                     nickname = backend.savedNickname(),
                     password = profile.password,
-                    persistNickname = false
+                    persistNickname = false,
+                    identityUid = profile.identityUid
                 )
             }
 
@@ -1733,6 +1674,12 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
 
             if (connected) {
                 collapsedChannelIds = backend.collapsedChannels(profile.id)
+                val sessionUid = backend.sessionIdentityUid
+                if (profile.identityUid.isBlank() && sessionUid.isNotBlank()) {
+                    if (profileStore.rememberIdentity(profile.id, sessionUid)) refreshProfiles()
+                    else connectionFailureDialog = "未能记住服务器身份" to
+                        (profileStore.lastError ?: "已连接，请检查手机存储。")
+                }
                 audioInputMode = backend.audioInputMode()
                 audioThreshold = backend.voiceActivationThreshold()
 
@@ -1812,10 +1759,11 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
             val (activeHost, activePort) = activeEndpoint
             host = activeHost
             port = activePort.toString()
-            currentProfileId = serverProfiles.firstOrNull { profile ->
-                profile.host.equals(activeHost, ignoreCase = true) &&
-                    profile.port == activePort
-            }?.id
+            val matches = serverProfiles.filter {
+                it.host.equals(activeHost, ignoreCase = true) && it.port == activePort &&
+                    (it.identityUid.isBlank() || it.identityUid == backend.sessionIdentityUid)
+            }
+            currentProfileId = (matches.find { it.id == currentProfileId } ?: matches.singleOrNull())?.id
             connected = true
             status = backend.status
             channels = backend.channels()
@@ -1856,9 +1804,11 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
             Log.w("TS3X_INVITE", "Invite import failed delivery=${delivery.sequence}")
             return@LaunchedEffect
         }
-        currentProfileId = imported.id
-        host = imported.host
-        port = imported.port.toString()
+        if (!connecting && !backend.connected) {
+            currentProfileId = imported.id
+            host = imported.host
+            port = imported.port.toString()
+        }
         refreshProfiles()
         status = "Server imported: ${imported.displayName}"
         Log.i("TS3X_INVITE", "Invite imported delivery=${delivery.sequence} host=${imported.host} port=${imported.port}")
@@ -2321,14 +2271,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                                         },
                                     monitoringIntervalMinutes =
                                         monitoringIntervalMinutes,
-                                    connecting =
-                                        (
-                                            connecting &&
-                                            currentProfileId ==
-                                                profile.id
-                                        ) ||
-                                        metadataProbeProfileId ==
-                                            profile.id,
+                                    connecting = connecting && currentProfileId == profile.id,
                                     onConnect = {
                                         connectSavedServer(profile)
                                     },
@@ -2603,6 +2546,19 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                         state = channelListState,
                         contentPadding = listPadding
                     ) {
+                        val lastId = serverProfiles.find { it.id == currentProfileId }?.lastChannelId
+                        val last = channels.find { it.id == lastId && it.id != backend.currentChannelId }
+                        if (last != null) {
+                            item(key = "return-to-channel") {
+                                OutlinedButton(
+                                    onClick = { selectAndJoin(last) },
+                                    enabled = joiningChannelId == null && !disconnecting,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
+                                ) {
+                                    Text("加入上次频道 · ${last.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
                         rows.forEach { (channel, depth) ->
                             val members = membersByChannel[channel.id].orEmpty()
                             item(key = "channel:${channel.id}", contentType = "channel") {
@@ -2897,9 +2853,6 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                                             port = imported.port.toString()
                                             refreshProfiles()
                                             status = "Server imported: ${imported.displayName}"
-                                            if (imported.name.isBlank() && imported.serverName.isBlank()) {
-                                                probeServerName(imported)
-                                            }
                                         }
                                     }
                                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -2931,11 +2884,12 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         if (serverEditorOpen) {
             ServerProfileDialog(
                 initial = editingServer,
+                backend = backend,
                 onDismiss = {
                     serverEditorOpen = false
                     editingServer = null
                 },
-                onSave = { profile ->
+                onSave = saveProfile@{ profile ->
                     // Use persisted state: duplicate saves and edits of an enabled profile
                     // are not another user activation of monitoring.
                     val monitoringWasEnabled = profileStore.get(profile.id)?.monitorEnabled == true
@@ -2944,7 +2898,9 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                         monitoringWasEnabled, profile.monitorEnabled,
                         powerStatus.batteryExempt, powerStatus.backgroundRestricted
                     )
-                    profileStore.upsert(profile)
+                    if (!profileStore.upsert(profile)) {
+                        return@saveProfile profileStore.lastError ?: "收藏保存失败，请检查手机存储。"
+                    }
                     serverEditorOpen = false
                     editingServer = null
                     refreshProfiles()
@@ -2956,16 +2912,8 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
 
                     syncLowMonitoring()
 
-                    if (
-                        profile.name.isBlank() &&
-                        profile.serverName.isBlank()
-                    ) {
-                        probeServerName(profile)
-                    } else {
-                        status =
-                            "Server saved: " +
-                                profile.displayName
-                    }
+                    status = "已收藏 " + profile.displayName
+                    null
                 }
             )
         }
@@ -2986,7 +2934,11 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                 confirmButton = {
                     TextButton(
                         onClick = {
-                            profileStore.delete(profile.id)
+                            if (!profileStore.delete(profile.id)) {
+                                status = profileStore.lastError ?: "删除收藏失败"
+                                deleteServer = null
+                                return@TextButton
+                            }
                             deleteServer = null
                             refreshProfiles()
                             syncLowMonitoring()
@@ -3016,6 +2968,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                 text = {
                     OutlinedTextField(
                         value = channelPassword,
+                        visualTransformation = PasswordVisualTransformation(),
                         onValueChange = { channelPassword = it },
                         label = { Text(channel.name) },
                         singleLine = true
@@ -3443,9 +3396,12 @@ private fun SavedServerRow(
 @Composable
 private fun ServerProfileDialog(
     initial: SavedServerProfile?,
+    backend: Ts3jBackend,
     onDismiss: () -> Unit,
-    onSave: (SavedServerProfile) -> Unit
+    onSave: (SavedServerProfile) -> String?
 ) {
+    var identityUid by remember { mutableStateOf(initial?.identityUid.orEmpty()) }
+    val identityUids = remember { backend.identityUids() }
     var serverNameOverride by remember {
         mutableStateOf(initial?.name.orEmpty())
     }
@@ -3527,12 +3483,11 @@ private fun ServerProfileDialog(
                 }
 
                 item {
-                    Text(
-                        "Client nickname and identity are global and are configured " +
-                            "through ⚙ Settings.",
-                        color = TextSecondary,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    IdentityChoice(identityUids, identityUid, enabled = true, allowDefault = true) {
+                        identityUid = it
+                    }
+                    Text("可在设置中导入电脑身份或新建身份。连接成功后会记住本次使用的身份。",
+                        color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 }
 
                 item {
@@ -3659,7 +3614,9 @@ private fun ServerProfileDialog(
                         address == null ->
                             validation = addressResult.exceptionOrNull()?.message ?: "Invalid server address"
 
-                        else -> onSave(
+                        identityUid.isNotBlank() && identityUid !in identityUids ->
+                            validation = "请先导入原身份或改选可用身份。"
+                        else -> validation = onSave(
                             SavedServerProfile(
                                 id = initial?.id
                                     ?: java.util.UUID.randomUUID().toString(),
@@ -3680,7 +3637,9 @@ private fun ServerProfileDialog(
                                 port = address.port,
                                 password = password,
                                 monitorEnabled = monitorEnabled,
-                                monitoredChannelIds = ids
+                                monitoredChannelIds = ids,
+                                identityUid = identityUid,
+                                lastChannelId = rememberedChannelForEdit(initial, address.host, address.port, identityUid)
                             )
                         )
                     }
@@ -3705,7 +3664,6 @@ private fun SettingsDialog(
     onDismiss: () -> Unit,
     onSaved: (String) -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var settingsSaving by remember { mutableStateOf(false) }
@@ -3727,6 +3685,44 @@ private fun SettingsDialog(
     var identityMessage by remember { mutableStateOf<String?>(null) }
     var confirmGenerate by remember { mutableStateOf(false) }
     var identityBusy by remember { mutableStateOf(false) }
+    var copyIdentity by remember { mutableStateOf(false) }
+    val uids = remember(identityInfo) { backend.identityUids() }
+
+    fun runIdentityAction(success: String, action: () -> Result<IdentityInfo>) {
+        if (connected || identityBusy) return
+        identityBusy = true
+        identityMessage = null
+        confirmGenerate = false
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { action() }
+                result.onSuccess {
+                    identityInfo = it
+                    identityImport = ""
+                    identitySecurityLevel = (it.securityLevel ?: 10).toString()
+                    identityMessage = success
+                }.onFailure {
+                    identityMessage = it.message ?: "身份操作失败，请检查身份文件和设备存储。"
+                }
+            } finally {
+                identityBusy = false
+            }
+        }
+    }
+    val importSuccess = "已导入并设为默认身份。已有收藏如需更换身份，请编辑对应服务器。"
+    val identityPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runIdentityAction(importSuccess) {
+            val document = runCatching {
+                require(uri.scheme == "content")
+                checkNotNull(context.contentResolver.openInputStream(uri)).use(::readIdentityDocument)
+            }.getOrNull()
+            if (document == null) Result.failure(IllegalArgumentException("无法读取，请选取不超过 64 KiB 的 TS3 身份文件。"))
+            else backend.importIdentity(document)
+        }
+    }
+    if (copyIdentity) {
+        ConfirmCopyIdentity(backend, { copyIdentity = false }) { identityMessage = it }
+    }
 
     var avatarPath by remember {
         mutableStateOf(
@@ -4294,58 +4290,52 @@ private fun SettingsDialog(
                     }
                 }
 
-                if (identityInfo.exportedIdentity.isNotBlank()) {
+                if (!connected && uids.isNotEmpty()) {
                     item {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    clipboard.setText(
-                                        AnnotatedString(identityInfo.exportedIdentity)
-                                    )
-                                    identityMessage =
-                                        "Identity export copied. Keep it private."
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                FittedControlLabel(R.string.ui_015)
+                        IdentityChoice(uids, identityInfo.clientUid, !identityBusy, allowDefault = false) { uid ->
+                            runIdentityAction("已切换默认身份。已绑定的收藏不受影响。") {
+                                backend.selectIdentity(uid)
                             }
-
+                        }
+                    }
+                }
+                if (identityInfo.saved || identityInfo.backupAvailable) {
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = !identityBusy && identityInfo.loadError == null,
+                                onClick = { copyIdentity = true }, modifier = Modifier.weight(1f)
+                            ) { FittedControlLabel(R.string.ui_015) }
                             if (identityInfo.backupAvailable) {
                                 OutlinedButton(
                                     enabled = !connected && !identityBusy,
                                     onClick = {
-                                        identityBusy = true
-                                        scope.launch {
-                                            val result = withContext(Dispatchers.IO) {
-                                                backend.restoreIdentityBackup()
-                                            }
-
-                                            identityBusy = false
-                                            if (result.isSuccess) {
-                                                identityInfo = result.getOrThrow()
-                                                identityMessage =
-                                                    "Previous identity restored"
-                                            } else {
-                                                identityMessage =
-                                                    result.exceptionOrNull()?.message
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    FittedControlLabel(R.string.ui_051)
-                                }
+                                        runIdentityAction("已恢复上一个默认身份。") { backend.restoreIdentityBackup() }
+                                    }, modifier = Modifier.weight(1f)
+                                ) { FittedControlLabel(R.string.ui_051) }
                             }
                         }
                     }
+                }
+                item {
+                    Button(
+                        enabled = !connected && !identityBusy,
+                        onClick = {
+                            runCatching { identityPicker.launch(arrayOf("*/*")) }
+                                .onFailure { identityMessage = "无法打开系统文件选择器，请检查文件管理应用。" }
+                        }, modifier = Modifier.fillMaxWidth()
+                    ) { Text("导入电脑端 TS3 身份文件 (.ini)") }
+                }
+                identityMessage?.let { message ->
+                    item { Text(message, color = TextPrimary, style = MaterialTheme.typography.bodySmall) }
                 }
 
                 item {
                     OutlinedTextField(
                         value = identityImport,
-                        onValueChange = { identityImport = it },
+                        onValueChange = { if (it.length <= IDENTITY_LIMIT) identityImport = it },
+                        keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
+                        visualTransformation = PasswordVisualTransformation(),
                         enabled = !connected && !identityBusy,
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text(stringResource(R.string.ui_027)) },
@@ -4361,24 +4351,8 @@ private fun SettingsDialog(
                             !identityBusy &&
                             identityImport.isNotBlank(),
                         onClick = {
-                            identityBusy = true
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    backend.importIdentity(identityImport)
-                                }
-
-                                identityBusy = false
-                                if (result.isSuccess) {
-                                    identityInfo = result.getOrThrow()
-                                    identityImport = ""
-                                    confirmGenerate = false
-                                    identityMessage =
-                                        "Identity imported. Server permissions will follow this UID."
-                                } else {
-                                    identityMessage =
-                                        result.exceptionOrNull()?.message
-                                }
-                            }
+                            val document = identityImport.removePrefix("\uFEFF")
+                            runIdentityAction(importSuccess) { backend.importIdentity(document) }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -4408,28 +4382,13 @@ private fun SettingsDialog(
                             if (!confirmGenerate) {
                                 confirmGenerate = true
                                 identityMessage =
-                                    "Press Generate again to confirm. A new identity changes the TeamSpeak UID."
+                                    "再次点击以创建新身份。新 UID 不会继承电脑端权限。"
                             } else {
                                 val level =
                                     identitySecurityLevel.toIntOrNull() ?: 10
 
-                                identityBusy = true
-                                scope.launch {
-                                    val result = withContext(Dispatchers.Default) {
-                                        backend.generateNewIdentity(level)
-                                    }
-
-                                    identityBusy = false
-                                    confirmGenerate = false
-
-                                    if (result.isSuccess) {
-                                        identityInfo = result.getOrThrow()
-                                        identityMessage =
-                                            "New identity generated. Previous identity kept as backup."
-                                    } else {
-                                        identityMessage =
-                                            result.exceptionOrNull()?.message
-                                    }
+                                runIdentityAction("独立身份已创建。已绑定的收藏仍使用原身份。") {
+                                    backend.generateNewIdentity(level)
                                 }
                             }
                         },
@@ -4445,9 +4404,9 @@ private fun SettingsDialog(
                     ) {
                         Text(
                             if (confirmGenerate) {
-                                "CONFIRM: Generate NEW identity"
+                                "确认创建新身份"
                             } else {
-                                "Generate new identity / key"
+                                "创建独立身份"
                             }
                         )
                     }
@@ -4456,9 +4415,9 @@ private fun SettingsDialog(
                 item {
                     Text(
                         if (connected) {
-                            "Disconnect before importing, generating, or restoring an identity."
+                            "请先断开连接，再导入、创建或切换身份。"
                         } else {
-                            "The identity export is a private credential. Anyone who obtains it can impersonate this TeamSpeak identity."
+                            "身份文件包含私钥，请只在可信设备间传输。已有服务器可在收藏中更换绑定的身份。"
                         },
                         color = if (connected) {
                             MaterialTheme.colorScheme.tertiary
@@ -4469,21 +4428,6 @@ private fun SettingsDialog(
                     )
                 }
 
-                identityMessage?.let { message ->
-                    item {
-                        Text(
-                            message,
-                            color = if (
-                                message.contains("error", ignoreCase = true)
-                            ) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                GreenAccent
-                            },
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
 
                 item {
                     HorizontalDivider()

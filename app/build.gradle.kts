@@ -68,6 +68,7 @@ dependencies {
     implementation("io.github.webrtc-sdk:android:150.7871.01")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 
     // Pinned upstream source plus the receive-counter/retransmission fix.
     // Use the same transport in the APK and protocol integration tests.
