@@ -4,17 +4,17 @@ import android.content.Context
 import android.content.res.Configuration
 import java.util.Locale
 
-/** App language is explicitly selected; English is the default, including legacy "system" values. */
+/** Use Chinese for this build by default. Preserve explicit choices on upgrade. */
 object AppLanguage {
     private const val PREFS = "ts3x_ui_locale"
     private const val KEY = "language"
 
     fun languageChoice(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "en")
-            ?.takeIf { it in setOf("en", "de", "ru") } ?: "en"
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "zh")
+            ?.takeIf { it in setOf("zh", "en", "de", "ru") } ?: "zh"
 
     fun saveLanguage(context: Context, language: String) {
-        require(language in setOf("en", "de", "ru"))
+        require(language in setOf("zh", "en", "de", "ru"))
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, language).apply()
     }
 

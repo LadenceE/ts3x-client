@@ -758,12 +758,10 @@ class MainActivity : ComponentActivity() {
         setContent { TeamSpeakApp(incomingIntentState) }
         val permissionPrefs = getSharedPreferences("ts3x_permission_prompts", Context.MODE_PRIVATE)
         if (!permissionPrefs.getBoolean("startup_requested", false)) {
-            val missing = buildList {
-                add(Manifest.permission.RECORD_AUDIO)
-                if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-            }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+            val missing = listOf(Manifest.permission.RECORD_AUDIO)
+                .filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
             permissionPrefs.edit().putBoolean("startup_requested", true).apply()
-            if (missing.isNotEmpty()) startupPermissions.launch(missing.toTypedArray())
+            if (missing.isNotEmpty()) runCatching { startupPermissions.launch(missing.toTypedArray()) }
         }
     }
 
@@ -3435,9 +3433,9 @@ private fun ServerProfileDialog(
         title = {
             Text(
                 if (initial == null) {
-                    "Add TeamSpeak server"
+                    "添加 TeamSpeak 服务器"
                 } else {
-                    "Edit TeamSpeak server"
+                    "编辑 TeamSpeak 服务器"
                 }
             )
         },
@@ -3454,9 +3452,7 @@ private fun ServerProfileDialog(
                         label = { Text(stringResource(R.string.ui_055)) },
                         supportingText = {
                             Text(
-                                "Manual value overrides Public name. Leave blank to " +
-                                    "use the Public name reported by Server Info; host/IP " +
-                                    "is used only if the server reports no name."
+                                "留空时显示主机地址。首次连接后会自动获取服务器名称。"
                             )
                         },
                         singleLine = true
@@ -4037,6 +4033,7 @@ private fun SettingsDialog(
                         Box {
                             OutlinedButton(onClick = { languageMenu = true }) {
                                 Text(when (selectedLanguage) {
+                                    "zh" -> "简体中文"
                                     "ru" -> "Русский"
                                     "de" -> "Deutsch"
                                     else -> "English"
@@ -4046,7 +4043,7 @@ private fun SettingsDialog(
                             }
                             DropdownMenu(expanded = languageMenu, onDismissRequest = { languageMenu = false }) {
                                 listOf(
-                                    "en" to "English", "de" to "Deutsch", "ru" to "Русский"
+                                    "zh" to "简体中文", "en" to "English", "de" to "Deutsch", "ru" to "Русский"
                                 ).forEach { (code, caption) ->
                                     DropdownMenuItem(
                                         text = { Text(caption) },
@@ -4231,9 +4228,9 @@ private fun SettingsDialog(
                         Column(Modifier.padding(12.dp)) {
                             Text(
                                 if (identityInfo.saved) {
-                                    "Persistent identity: SAVED"
+                                    "身份已保存"
                                 } else {
-                                    "Persistent identity: NOT CREATED"
+                                    "尚未创建身份"
                                 },
                                 color = if (
                                     identityInfo.saved &&
@@ -4275,7 +4272,7 @@ private fun SettingsDialog(
                             identityInfo.loadError?.let {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    "Identity load error: $it",
+                                    "身份读取失败。$it",
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.bodySmall
                                 )
@@ -4455,7 +4452,7 @@ private fun SettingsDialog(
                     item {
                         Column {
                             Text(
-                                "Voice activation threshold: ${(voiceThreshold * 100).toInt()}%",
+                                "语音激活阈值 ${(voiceThreshold * 100).toInt()}%",
                                 color = TextPrimary
                             )
                             Slider(
@@ -5173,7 +5170,7 @@ private fun AudioDock(
             Spacer(Modifier.width(5.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    nickname.ifBlank { "TS3X Client" },
+                    nickname.ifBlank { "Tewi Voice" },
                     color = DockText,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
