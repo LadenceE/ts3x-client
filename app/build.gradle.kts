@@ -11,11 +11,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.morsen.ts3xclient"
+        applicationId = "local.tewi.ts3voice"
         minSdk = 26
         targetSdk = 35
-        versionCode = 560
-        versionName = "0.12.0"
+        versionCode = 561
+        versionName = "0.12.0-tewi.1"
     }
 
     buildTypes {

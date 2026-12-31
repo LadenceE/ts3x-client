@@ -900,9 +900,9 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
     var inviteLinkError by remember { mutableStateOf<String?>(null) }
     var sharingInvite by remember { mutableStateOf<SavedServerProfile?>(null) }
     var inviteResolving by remember { mutableStateOf(false) }
-    var availableRelease by remember { mutableStateOf<AvailableRelease?>(null) }
+    // Upstream APKs have a different package and signing key. Keep the local preview only.
     var previewUpdate by remember { mutableStateOf(false) }
-    val displayedRelease = if (previewUpdate) AvailableRelease.preview() else availableRelease
+    val displayedRelease = if (previewUpdate) AvailableRelease.preview() else null
     val scanInvalidMessage = stringResource(R.string.invite_qr_invalid)
     val scanPrompt = stringResource(R.string.invite_scan_prompt)
     val resolveError = stringResource(R.string.invite_resolve_failed)
@@ -915,7 +915,6 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
             } else inviteLinkError = scanInvalidMessage
         }
     }
-    LaunchedEffect(Unit) { availableRelease = ReleaseUpdates.check(context) }
 
     var deleteServer by remember { mutableStateOf<SavedServerProfile?>(null) }
     var currentProfileId by remember { mutableStateOf<String?>(null) }
@@ -2188,14 +2187,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                         var renderedRelease by remember { mutableStateOf(displayedRelease) }
                         SideEffect { displayedRelease?.let { renderedRelease = it } }
                         (displayedRelease ?: renderedRelease)?.let { release ->
-                            ReleaseUpdatePanel(release) {
-                                if (release.isPreview) {
-                                    previewUpdate = false
-                                } else {
-                                    ReleaseUpdates.dismiss(context, release)
-                                    availableRelease = null
-                                }
-                            }
+                            ReleaseUpdatePanel(release) { previewUpdate = false }
                         }
                     }
                 }

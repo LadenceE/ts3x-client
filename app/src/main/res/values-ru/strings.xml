@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">TS3X Client</string>
+    <string name="app_name">Tewi Voice</string>
     <string name="ui_language">Язык</string>
     <string name="ui_follow_system">Как в системе</string>
     <string name="ui_001">+ Добавить</string>
