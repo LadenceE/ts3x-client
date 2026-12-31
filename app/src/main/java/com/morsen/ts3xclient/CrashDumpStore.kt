@@ -5,8 +5,6 @@ import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import java.io.File
-import java.io.PrintWriter
-import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -112,24 +110,20 @@ object CrashDumpStore {
                 else -> "Crash"
             }
 
-            val trace = runCatching {
-                exit.traceInputStream?.bufferedReader()?.use { it.readText() }
-            }.getOrNull().orEmpty()
-
+            // Platform traces can be unbounded or contain sensitive text. Keep only
+            // the exit category and metadata when examining a previous launch.
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US)
                 .format(Date(exit.timestamp))
             val file = File(dumpDir(context), "exit-$stamp.txt")
             file.bufferedWriter().use { writer ->
-                writer.appendLine("TS3X Client abnormal exit report")
+                writer.appendLine("Tewi Voice abnormal exit report")
                 writer.appendLine("Timestamp: ${Date(exit.timestamp)}")
                 writer.appendLine("Version: ${appVersion(context)}")
                 writer.appendLine("Android: ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}")
                 writer.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
                 writer.appendLine("Reason: $reason")
-                writer.appendLine("Description: ${exit.description.orEmpty()}")
                 writer.appendLine("Importance: ${exit.importance}")
                 writer.appendLine()
-                if (trace.isNotBlank()) writer.append(trace)
             }
 
             prefs.edit().putLong("last_exit_timestamp", exit.timestamp).apply()
@@ -145,20 +139,14 @@ object CrashDumpStore {
             val dir = dumpDir(context)
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
             val file = File(dir, "crash-$stamp.txt")
-            val trace = StringWriter().also { sw ->
-                throwable.printStackTrace(PrintWriter(sw))
-            }.toString()
-
             file.bufferedWriter().use { writer ->
-                writer.appendLine("TS3X Client crash report")
+                writer.appendLine("Tewi Voice crash report")
                 writer.appendLine("Timestamp: ${Date()}")
                 writer.appendLine("Version: ${appVersion(context)}")
                 writer.appendLine("Android: ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}")
                 writer.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
-                writer.appendLine("Thread: ${thread.name} [id=${thread.id}]")
-                writer.appendLine("Exception: ${throwable.javaClass.name}: ${throwable.message.orEmpty()}")
-                writer.appendLine()
-                writer.append(trace)
+                writer.appendLine("Thread ID: ${thread.id}")
+                writer.append(safeCrashTrace(throwable))
             }
 
             list(context)
@@ -179,5 +167,13 @@ object CrashDumpStore {
                     kotlin.system.exitProcess(10)
                 }
         }
+    }
+}
+
+/** Omit exception messages, suppressed details and user-defined thread names. */
+internal fun safeCrashTrace(throwable: Throwable): String = buildString {
+    generateSequence(throwable) { it.cause }.take(8).forEach { error ->
+        appendLine(error.javaClass.name)
+        error.stackTrace.take(64).forEach { frame -> appendLine("  at $frame") }
     }
 }
