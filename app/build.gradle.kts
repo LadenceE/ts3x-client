@@ -14,8 +14,8 @@ android {
         applicationId = "local.tewi.ts3voice"
         minSdk = 26
         targetSdk = 35
-        versionCode = 562
-        versionName = "0.12.0-tewi.2"
+        versionCode = 563
+        versionName = "0.12.0-tewi.3"
     }
 
     buildTypes {

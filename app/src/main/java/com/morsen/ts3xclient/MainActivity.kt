@@ -768,6 +768,7 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
     var serverEditorOpen by remember { mutableStateOf(false) }
     // This is a user-action event, not a dialog to restore on the next app launch.
     var monitoringBackgroundPrompt by remember { mutableStateOf(false) }
+    var desktopImportOpen by rememberSaveable { mutableStateOf(false) }
     var inviteLinkDialogOpen by rememberSaveable { mutableStateOf(false) }
     var inviteLinkText by remember { mutableStateOf("") }
     var inviteLinkError by remember { mutableStateOf<String?>(null) }
@@ -1938,6 +1939,10 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                     },
                     actions = {
                         if (!connected) {
+                            TextButton(
+                                onClick = { desktopImportOpen = true },
+                                enabled = !connecting && !disconnecting && login.pending == null
+                            ) { Text("迁移收藏", color = GreenAccent, maxLines = 1) }
                             IconButton(
                                 onClick = {
                                     settingsGeneration++
@@ -2701,6 +2706,18 @@ internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, l
                     ) {
                         FittedControlLabel(R.string.ui_009)
                     }
+                }
+            )
+        }
+
+        if (desktopImportOpen && !connected && !connecting) {
+            DesktopBookmarkDialog(
+                backend = backend,
+                store = profileStore,
+                onDismiss = { desktopImportOpen = false },
+                onImported = {
+                    desktopImportOpen = false
+                    refreshProfiles()
                 }
             )
         }

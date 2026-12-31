@@ -89,6 +89,36 @@ class ServerProfileStore internal constructor(private val storage: CredentialSto
         if (index >= 0) items[index] = profile else items.add(profile)
     }
 
+    /** Recompute matches under the store lock, since profiles can change after preview. */
+    internal fun importBookmarks(
+        batch: BookmarkBatch,
+        identityUid: String,
+        bindExisting: Boolean = false
+    ): Result<BookmarkImportResult> = synchronized(lock) {
+        var added = 0
+        var bound = 0
+        val saved = edit { items ->
+            val plan = DesktopBookmarks.plan(batch, items)
+            if (bindExisting && identityUid.isNotBlank()) {
+                for (index in plan.bindableIndices) {
+                    items[index] = items[index].copy(identityUid = identityUid)
+                    bound++
+                }
+            }
+            for (entry in plan.additions) {
+                items.add(SavedServerProfile(
+                    name = entry.name,
+                    host = entry.host,
+                    port = entry.port,
+                    identityUid = identityUid
+                ))
+                added++
+            }
+        }
+        if (saved) Result.success(BookmarkImportResult(added, bound, batch.entries.size - added - bound))
+        else Result.failure(IllegalStateException(lastError ?: "无法保存收藏。"))
+    }
+
     fun updateServerName(id: String, serverName: String): Boolean =
         update(id) { if (serverName.isBlank()) it else it.copy(serverName = serverName.trim()) }
 
@@ -114,7 +144,8 @@ class ServerProfileStore internal constructor(private val storage: CredentialSto
     private fun edit(change: (MutableList<SavedServerProfile>) -> Unit): Boolean = synchronized(lock) {
         // Never turn a failed read into a successful replacement with an empty list.
         val current = try {
-            load()
+            // Fold any pending legacy migration into the same encrypted write.
+            load(migrateOnRead = false)
         } catch (_: Exception) {
             lastError = READ_FAILED
             return@synchronized false
@@ -131,7 +162,7 @@ class ServerProfileStore internal constructor(private val storage: CredentialSto
         }
     }
 
-    private fun load(): List<SavedServerProfile> {
+    private fun load(migrateOnRead: Boolean = true): List<SavedServerProfile> {
         val encrypted = storage.read()
         val raw = encrypted ?: storage.legacy(LEGACY_PROFILES) ?: return emptyList()
         val array = JSONArray(raw)
@@ -159,7 +190,7 @@ class ServerProfileStore internal constructor(private val storage: CredentialSto
                 lastChannelId = obj.optLong("lastChannelId").takeIf { it > 0L }
             )
         }
-        if (encrypted == null) save(items)
+        if (encrypted == null && migrateOnRead) save(items)
         return items
     }
 
