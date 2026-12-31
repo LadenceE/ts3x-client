@@ -358,6 +358,13 @@ class Ts3jBackend(
     private val socketClassName =
         "com.github.manevolent.ts3j.protocol.socket.client.LocalTeamspeakClientSocket"
 
+    private var loginOwner: java.util.concurrent.atomic.AtomicBoolean? = null
+
+    @Synchronized
+    internal fun discardLogin(login: java.util.concurrent.atomic.AtomicBoolean) {
+        if (loginOwner === login && connected) disconnect()
+    }
+
     @Synchronized
     fun connect(
         host: String,
@@ -365,7 +372,8 @@ class Ts3jBackend(
         nickname: String,
         password: String,
         persistNickname: Boolean = true,
-        identityUid: String = ""
+        identityUid: String = "",
+        login: java.util.concurrent.atomic.AtomicBoolean? = null
     ): Result<Unit> =
         runCatching {
             sessionTasks.stop()
@@ -379,6 +387,8 @@ class Ts3jBackend(
                 disconnect()
             }
 
+            loginOwner = login
+            check(login?.get() != false)
             clearSessionGroupMetadata()
             channelCache.clear()
             clientCache.clear()
@@ -501,6 +511,7 @@ class Ts3jBackend(
 
             phase("handshake.end")
             if (!transportConnected(socket)) throw ConnectionFailure(ConnectionIssue.INTERRUPTED)
+            check(login?.get() != false)
             // Never buffer samples during DNS, endpoint retries or authentication.
             // ts3j starts a fresh microphone timer when installed on a connected socket.
             if (enableAudio) {
@@ -2868,7 +2879,8 @@ class Ts3jBackend(
             IdentityInfo(saved = false, loadError = "无法读取身份，请解锁设备并检查存储空间。")
         }
 
-    fun exportIdentity(): String? = runCatching { identities.export(sessionIdentityUid) }.getOrNull()
+    fun exportIdentity(uid: String): String? =
+        uid.takeIf { it.isNotBlank() }?.let { runCatching { identities.export(it) }.getOrNull() }
 
     @Synchronized
     private fun changeIdentity(success: String, action: () -> IdentityInfo): Result<IdentityInfo> =

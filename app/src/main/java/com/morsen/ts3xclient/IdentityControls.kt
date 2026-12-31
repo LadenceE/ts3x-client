@@ -56,18 +56,18 @@ internal fun IdentityChoice(
 
 @Composable
 internal fun ConfirmCopyIdentity(
-    backend: Ts3jBackend, onDismiss: () -> Unit, onMessage: (String) -> Unit
+    backend: Ts3jBackend, uid: String, onDismiss: () -> Unit, onMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("将身份私钥复制到剪贴板？") },
-        text = { Text("剪贴板可能被其他应用读取或同步。任何获得副本的人都能使用此身份。请仅在可信设备上操作，用完立即清除剪贴板。") },
+        text = { Text("要复制的 UID 为 $uid。剪贴板可能被其他应用读取或同步。任何获得副本的人都能使用此身份。请仅在可信设备上操作，用完立即清除剪贴板。") },
         confirmButton = {
             TextButton(onClick = {
                 onDismiss()
                 val copied = runCatching {
-                    val export = checkNotNull(backend.exportIdentity())
+                    val export = checkNotNull(backend.exportIdentity(uid))
                     val clip = ClipData.newPlainText("TS3 identity", export)
                     clip.description.extras = PersistableBundle().apply {
                         putBoolean("android.content.extra.IS_SENSITIVE", true)

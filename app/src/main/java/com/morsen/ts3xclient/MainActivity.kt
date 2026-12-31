@@ -1,5 +1,6 @@
 package com.morsen.ts3xclient
 
+import androidx.activity.viewModels
 import android.Manifest
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -727,6 +728,7 @@ private fun cacheCurrentServerIcon(context: Context, backend: Ts3jBackend, host:
 data class IncomingInviteDelivery(val intent: Intent, val sequence: Long)
 
 class MainActivity : ComponentActivity() {
+    private val login by viewModels<VoiceLogin>()
     // Permission approval on first launch must never start recording or push-to-talk.
     private val startupPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -755,7 +757,7 @@ class MainActivity : ComponentActivity() {
         ConnectionDiagnostics.initialize(applicationContext)
         ConnectionDiagnostics.event("activity.created", "restored=${savedInstanceState != null}")
         receiveInviteIntent(intent, "onCreate")
-        setContent { TeamSpeakApp(incomingIntentState) }
+        setContent { TeamSpeakApp(incomingIntentState, login) }
         val permissionPrefs = getSharedPreferences("ts3x_permission_prompts", Context.MODE_PRIVATE)
         if (!permissionPrefs.getBoolean("startup_requested", false)) {
             val missing = listOf(Manifest.permission.RECORD_AUDIO)
@@ -848,7 +850,7 @@ private data class OpenChatConversation(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
+internal fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>, login: VoiceLogin) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val backend = remember { VoiceSession.backend(context) }
     val screenSharing = remember(backend) { backend.screenSharing }
@@ -1634,8 +1636,8 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         }
     }
 
-    fun connectSavedServer(profile: SavedServerProfile) {
-        if (connecting || disconnecting || backend.connected) return
+    fun connectSavedServer(profile: SavedServerProfile, resume: VoiceLogin.Attempt? = null) {
+        if (resume == null && (connecting || disconnecting || backend.connected || login.pending != null)) return
 
         currentProfileId = profile.id
         host = profile.host
@@ -1650,20 +1652,10 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         // Prevent a periodic Low probe from starting while Full mode is active.
         FullFunctionRuntime.active = true
 
+        val attempt = resume ?: login.start(profile, backend)
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                LowFunctionMonitorWorker.awaitIdle()
-
-                backend.connect(
-                    host = profile.host,
-                    port = profile.port,
-                    nickname = backend.savedNickname(),
-                    password = profile.password,
-                    persistNickname = false,
-                    identityUid = profile.identityUid
-                )
-            }
-
+            val result = attempt.result.await()
+            login.consume(attempt)
             connecting = false
             status = backend.status
             connected = result.isSuccess && backend.connected
@@ -1728,6 +1720,10 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
     }
 
     LaunchedEffect(Unit) {
+        login.pending?.let {
+            connectSavedServer(it.profile, resume = it)
+            return@LaunchedEffect
+        }
         // The foreground service owns the socket across Activity recreation.
         // Compose remember state, including currentProfileId and host/port, does not
         // survive closing the Activity from recents. Restore it from the live socket.
@@ -2965,6 +2961,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                 text = {
                     OutlinedTextField(
                         value = channelPassword,
+                        keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
                         visualTransformation = PasswordVisualTransformation(),
                         onValueChange = { channelPassword = it },
                         label = { Text(channel.name) },
@@ -3412,6 +3409,7 @@ private fun ServerProfileDialog(
     var password by remember {
         mutableStateOf(initial?.password.orEmpty())
     }
+    var passwordEdited by remember { mutableStateOf(false) }
     var monitorEnabled by remember {
         mutableStateOf(initial?.monitorEnabled ?: false)
     }
@@ -3504,7 +3502,8 @@ private fun ServerProfileDialog(
                 item {
                     OutlinedTextField(
                         value = password,
-                        onValueChange = { password = it },
+                        onValueChange = { password = it; passwordEdited = true },
+                        keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text(stringResource(R.string.ui_059)) },
                         singleLine = true,
@@ -3609,6 +3608,9 @@ private fun ServerProfileDialog(
                         address == null ->
                             validation = addressResult.exceptionOrNull()?.message ?: "Invalid server address"
 
+                        initial != null && password.isNotEmpty() && !passwordEdited &&
+                            (!initial.host.equals(address.host, true) || initial.port != address.port) ->
+                            validation = "服务器地址已改变。请清空或重新输入密码，避免把原凭据用于其他服务器。"
                         identityUid.isNotBlank() && identityUid !in identityUids ->
                             validation = "请先导入原身份或改选可用身份。"
                         else -> validation = onSave(
@@ -3716,7 +3718,7 @@ private fun SettingsDialog(
         }
     }
     if (copyIdentity) {
-        ConfirmCopyIdentity(backend, { copyIdentity = false }) { identityMessage = it }
+        ConfirmCopyIdentity(backend, identityInfo.clientUid, { copyIdentity = false }) { identityMessage = it }
     }
 
     var avatarPath by remember {
