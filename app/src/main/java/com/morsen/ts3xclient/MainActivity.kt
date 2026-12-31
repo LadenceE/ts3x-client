@@ -1720,30 +1720,10 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                 }
             } else {
                 FullFunctionRuntime.active = false
-                status = backend.status
-                val failure = result.exceptionOrNull()
-                val causeText = generateSequence(failure) { it.cause }
-                    .take(12)
-                    .joinToString(" | ") { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
-                val diagnosticText = "$causeText | ${backend.status}"
-                val identityRejected = diagnosticText.contains(
-                    "could not validate client identity", ignoreCase = true
-                ) || diagnosticText.contains(
-                    "invalid client identity", ignoreCase = true
-                )
-                val passwordRejected = diagnosticText.contains(
-                    "invalid server password", ignoreCase = true
-                )
-                // Show a modal only for an explicit server rejection. Generic timeouts
-                // and connection errors still use the bottom connection status.
-                connectionFailureDialog = when {
-                    identityRejected -> "Identity rejected" to
-                        "Increase your Identity Security Level in Settings and try again."
-                    passwordRejected -> "Invalid server password" to
-                        "Check the server password and try connecting again."
-                    else -> null
-                }
-                Log.w("TS3X_CONN", "connection.failed identityRejected=$identityRejected passwordRejected=$passwordRejected details=$diagnosticText")
+                val issue = connectionIssue(result.exceptionOrNull())
+                status = issue.title
+                connectionFailureDialog = issue.title to issue.advice
+                Log.w("TS3X_CONN", "connection.failed reason=${issue.name}")
                 syncLowMonitoring()
             }
         }

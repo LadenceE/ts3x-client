@@ -15,13 +15,14 @@ public class LocalClientHandlerRetrievingData extends LocalClientHandlerFull {
     @Override
     protected void handleCommand(MultiCommand command) throws CommandProcessException {
         if (command.getName().equalsIgnoreCase("error")) {
+            getClient().recordHandshakeRejection(command.simplifyFirst());
             try {
                 getClient().setState(ClientConnectionState.DISCONNECTED);
             } catch (Exception e) {
                 getClient().getExceptionHandler().accept(e);
             }
 
-            throw new CommandProcessException(command.simplifyOne().get("msg").getValue());
+            return;
         }
 
         CommandProcessor processor = getClient().getCommandProcessor();

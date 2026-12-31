@@ -269,9 +269,8 @@ public class LocalClientHandlerConnecting extends LocalClientHandler {
                 getClient().setCommandProcessor(getClient());
                 getClient().setState(ClientConnectionState.RETRIEVING_DATA);
             } else if (command.getName().equals("error")) {
+                getClient().recordHandshakeRejection(command);
                 getClient().setState(ClientConnectionState.DISCONNECTED);
-
-                throw new IOException(command.get("msg").getValue());
             } else {
                 throw new IOException("Unknown Init command: " + command.getName());
             }

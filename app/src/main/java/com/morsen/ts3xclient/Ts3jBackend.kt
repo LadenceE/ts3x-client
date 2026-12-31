@@ -14,7 +14,6 @@ import com.morsen.ts3xclient.protocol.TeamSpeakDisconnect
 import com.morsen.ts3xclient.protocol.TeamSpeakSessionTasks
 import com.morsen.ts3xclient.protocol.TeamSpeakCredentials
 import java.io.IOException
-import java.io.PrintStream
 import java.io.File
 import java.io.ByteArrayOutputStream
 import java.lang.reflect.InvocationTargetException
@@ -407,9 +406,7 @@ class Ts3jBackend(
                 })
             socket.javaClass.getMethod("setExceptionHandler", java.util.function.Consumer::class.java)
                 .invoke(socket, java.util.function.Consumer<Throwable> { error ->
-                    ConnectionDiagnostics.event("protocol.error",
-                        "type=${rootClass(error)} message=${rootMessage(error).take(250)}")
-                    error.printStackTrace()
+                    ConnectionDiagnostics.event("protocol.error", "type=${error.javaClass.simpleName}")
                 })
             val commandSender = TeamSpeakFileTransfers.CommandSender { command, arguments ->
                 check(socketRef.get() === socket) { "TeamSpeak session has changed" }
@@ -430,7 +427,7 @@ class Ts3jBackend(
 
             phase("identity.begin")
             status = "Loading TeamSpeak identity…"
-            val entry = identities.forConnection(identityUid)
+            val entry = readingConnectionIdentity { identities.forConnection(identityUid) }
             val identity = entry.identity
             boundIdentityUid = entry.uid
             chatIdentityKey = MessageDigest.getInstance("SHA-256")
@@ -474,17 +471,15 @@ class Ts3jBackend(
                 for ((index, candidate) in candidates.withIndex()) {
                     endpoint = candidate
                     val remaining = handshakeDeadline - android.os.SystemClock.elapsedRealtime()
-                    check(remaining > 0) { "TeamSpeak connection deadline exceeded" }
+                    if (remaining <= 0) throw java.util.concurrent.TimeoutException()
                     val hasNext = index < candidates.lastIndex
                     val initialReplyTimeout = if (hasNext) minOf(2_500L, remaining) else remaining
                     status = "Connecting to ${candidate.address.hostAddress}:${candidate.port}…"
                     ConnectionDiagnostics.event("connect.attempt",
                         "index=${index + 1} total=${candidates.size} port=${candidate.port} budgetMs=$remaining")
                     try {
-                        connectWithIdentityRejectionDetection(socket) {
-                            connect.invoke(socket, candidate, TeamSpeakCredentials.serverPassword(password),
-                                remaining, initialReplyTimeout)
-                        }
+                        connect.invoke(socket, candidate, TeamSpeakCredentials.serverPassword(password),
+                            remaining, initialReplyTimeout)
                         break
                     } catch (error: Throwable) {
                         val unanswered = socket.javaClass.getMethod("wasLastConnectUnanswered").invoke(socket) == true
@@ -505,7 +500,7 @@ class Ts3jBackend(
             fileTransfersRef.set(TeamSpeakFileTransfers(commandSender, endpoint.address.hostAddress))
 
             phase("handshake.end")
-            check(transportConnected(socket)) { "TeamSpeak transport disconnected during handshake" }
+            if (!transportConnected(socket)) throw ConnectionFailure(ConnectionIssue.INTERRUPTED)
             // Never buffer samples during DNS, endpoint retries or authentication.
             // ts3j starts a fresh microphone timer when installed on a connected socket.
             if (enableAudio) {
@@ -520,7 +515,7 @@ class Ts3jBackend(
 
             // Only the authenticated transport is required to enter the existing UI.
             // Large subscriptions and avatar uploads continue independently.
-            check(transportConnected(socket)) { "TeamSpeak transport disconnected before ready" }
+            if (!transportConnected(socket)) throw ConnectionFailure(ConnectionIssue.INTERRUPTED)
             connected = true
             status = "Connected"
             healthFailureCount.set(0)
@@ -540,7 +535,7 @@ class Ts3jBackend(
                     if (savedAvatarPath() != null) publishSavedAvatar(socket).getOrThrow()
                 }
             }, { error ->
-                recordEvent("Session metadata warning: ${rootMessage(error)}")
+                recordEvent("Session metadata warning: ${error.javaClass.simpleName}")
                 ConnectionDiagnostics.event("subscription.warning", "error=${rootClass(error)} transport=${socketTransportState()}")
             }, {
                 markConnectionLost("Connection lost", socket)
@@ -550,20 +545,21 @@ class Ts3jBackend(
             if (!enableAudio && !metadataOnly) check(sessionTasks.awaitInitialization(45_000L)) {
                 "TeamSpeak initial snapshot did not complete"
             }
-            check(transportConnected(socket)) { "TeamSpeak transport disconnected before ready" }
+            if (!transportConnected(socket)) throw ConnectionFailure(ConnectionIssue.INTERRUPTED)
             phase("ready")
             ConnectionDiagnostics.event("session.connected",
                 "clientId=$ownClientId transport=${socketTransportState()} " +
                     "elapsedMs=${android.os.SystemClock.elapsedRealtime() - connectStarted}")
 
             Unit
-        }.onFailure {
+        }.recoverCatching { error ->
+            val issue = connectionIssue(error)
             sessionTasks.stop()
             connected = false
             fileTransfersRef.getAndSet(null)?.close()
             clientLookupRef.getAndSet(null)?.close()
-            status = "${rootClass(it)}: ${rootMessage(it)}"
-            recordEvent("CONNECT ERROR: $status")
+            status = issue.title
+            recordEvent("CONNECT ERROR: ${issue.name}")
 
             // Do not leave a half-created UDP socket behind.
             audioEngine.detach()
@@ -571,106 +567,8 @@ class Ts3jBackend(
             socketRef.getAndSet(null)?.let { socket ->
                 runCatching { socket.javaClass.getMethod("close").invoke(socket) }
             }
+            throw ConnectionFailure(issue)
         }
-
-    /**
-     * ts3j reports some early server handshake rejections only on System.err,
-     * then the caller receives a generic connection timeout. Observe only the
-     * exact server identity/password rejection while connect() is executing, forward all
-     * stderr output unchanged and restore the original stream in finally.
-     * Never infer an identity error from a timeout alone.
-     */
-    private fun connectWithIdentityRejectionDetection(socket: Any, connectAction: () -> Unit) {
-        val original = System.err
-        val rejection = AtomicReference<String?>(null)
-        // ts3j's NetworkHandler calls Throwable.printStackTrace(), which writes
-        // to PrintStream in chunks; overriding println(String) alone misses it.
-        // Forward bytes unchanged and only retain a bounded tail for matching.
-        val tail = StringBuilder()
-        val observedOutput = object : java.io.OutputStream() {
-            @Synchronized
-            private fun inspect(bytes: ByteArray, offset: Int, length: Int) {
-                if (rejection.get() != null || length <= 0) return
-                tail.append(String(bytes, offset, length, Charsets.UTF_8))
-                if (tail.length > 2048) tail.delete(0, tail.length - 2048)
-                val value = tail.toString()
-                val reason = when {
-                    value.contains("could not validate client identity", ignoreCase = true) ||
-                        value.contains("invalid client identity", ignoreCase = true) ->
-                        "could not validate client identity"
-                    value.contains("invalid server password", ignoreCase = true) ->
-                        "invalid server password"
-                    value.contains("client version is too old", ignoreCase = true) ||
-                        value.contains("client version too old", ignoreCase = true) ->
-                        "client version is too old for this server"
-                    else -> null
-                }
-                if (reason != null && rejection.compareAndSet(null, reason)) {
-                    Log.w("TS3X_CONN", "protocol.server.rejected reason=$reason")
-                }
-            }
-
-            override fun write(value: Int) {
-                original.write(value)
-                inspect(byteArrayOf(value.toByte()), 0, 1)
-            }
-
-            override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                original.write(bytes, offset, length)
-                inspect(bytes, offset, length)
-            }
-
-            override fun flush() { original.flush() }
-        }
-        val observer = PrintStream(observedOutput, true)
-        val installed = runCatching { System.setErr(observer); System.err === observer }
-            .getOrDefault(false)
-        Log.i("TS3X_CONN", "protocol.identity.observer installed=$installed")
-        try {
-            // Reflection's connect() blocks for up to 10 seconds even when the network
-            // handler has already printed a definitive server refusal. Observe that
-            // refusal while connect() runs, then close the socket to abort the handshake.
-            val done = java.util.concurrent.CountDownLatch(1)
-            val connectError = AtomicReference<Throwable?>(null)
-            val worker = Thread({
-                try {
-                    connectAction()
-                } catch (error: Throwable) {
-                    connectError.set(error)
-                } finally {
-                    done.countDown()
-                }
-            }, "TS3X-ConnectHandshake").apply { isDaemon = true }
-            worker.start()
-
-            var rejectionReason: String? = null
-            while (true) {
-                rejectionReason = rejection.get()
-                if (rejectionReason != null) break
-                if (done.await(25L, TimeUnit.MILLISECONDS)) {
-                    rejectionReason = rejection.get()
-                    break
-                }
-            }
-
-            if (rejectionReason != null) {
-                Log.w("TS3X_CONN", "protocol.server.rejection.fast_abort reason=$rejectionReason")
-                // close() is deliberately used instead of disconnect(): the handshake
-                // never reached CONNECTED, so a graceful clientdisconnect would block.
-                runCatching { socket.javaClass.getMethod("close").invoke(socket) }
-                    .onFailure { Log.w("TS3X_CONN", "protocol.server.rejection.close_failed", it) }
-                // Give the connect worker a short window to leave the socket's state
-                // machine before the outer failure path clears session resources.
-                done.await(350L, TimeUnit.MILLISECONDS)
-                throw IllegalStateException("Server rejected connection: $rejectionReason", connectError.get())
-            }
-            connectError.get()?.let { throw it }
-        } finally {
-            if (installed && System.err === observer) System.setErr(original)
-            observer.flush()
-            // Never close observer: it delegates to the Android runtime's stderr.
-        }
-    }
 
     /**
      * Graceful TeamSpeak disconnect.

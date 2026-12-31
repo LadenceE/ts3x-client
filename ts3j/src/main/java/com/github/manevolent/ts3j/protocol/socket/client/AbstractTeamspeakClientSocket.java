@@ -263,15 +263,21 @@ public abstract class AbstractTeamspeakClientSocket
 
     public void waitForState(ClientConnectionState state, long wait)
             throws InterruptedException, TimeoutException {
+        waitForState(state, wait, false);
+    }
+
+    /** During connect, DISCONNECTED is terminal. Other callers may wait across reconnects. */
+    protected final boolean waitForState(ClientConnectionState state, long wait, boolean stopOnDisconnect)
+            throws InterruptedException, TimeoutException {
         synchronized (connectionStateLock) {
-            long start = System.currentTimeMillis();
-
-            while (connectionState != state && System.currentTimeMillis() - start < wait) {
-                connectionStateLock.wait(Math.max(0L, wait - (System.currentTimeMillis() - start)));
+            long started = System.nanoTime();
+            while (connectionState != state) {
+                if (stopOnDisconnect && connectionState == ClientConnectionState.DISCONNECTED) return false;
+                long remaining = TimeUnit.MILLISECONDS.toNanos(wait) - (System.nanoTime() - started);
+                if (remaining <= 0) throw new TimeoutException("timeout waiting for " + state.name() + " state");
+                TimeUnit.NANOSECONDS.timedWait(connectionStateLock, remaining);
             }
-
-            if (connectionState != state)
-                throw new TimeoutException("timeout waiting for " + state.name() + " state");
+            return true;
         }
     }
 

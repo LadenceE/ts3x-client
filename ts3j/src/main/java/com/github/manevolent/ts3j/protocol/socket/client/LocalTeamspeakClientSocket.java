@@ -50,6 +50,15 @@ public class LocalTeamspeakClientSocket
 
     private volatile InetSocketAddress remote;
     private volatile boolean initialReplyReceived, lastConnectUnanswered;
+    private volatile HandshakeRejectedException rejection;
+
+    /** Publish the refusal before DISCONNECTED wakes the thread in connect(). */
+    public void recordHandshakeRejection(SingleCommand command) {
+        markInitialResponseReceived();
+        rejection = new HandshakeRejectedException(
+                command != null && command.has("msg") ? command.get("msg").getValue() : null);
+    }
+
     public void markInitialResponseReceived() { initialReplyReceived = true; }
     public boolean wasLastConnectUnanswered() { return lastConnectUnanswered; }
     private volatile Consumer<String> handshakeObserver;
@@ -374,6 +383,7 @@ public class LocalTeamspeakClientSocket
         if (timeout <= 0 || firstReplyTimeout <= 0) throw new IllegalArgumentException("Invalid connection timeout");
         initialReplyReceived = false;
         lastConnectUnanswered = false;
+        rejection = null;
         try {
             ClientConnectionState connectionState = getState();
 
@@ -419,7 +429,7 @@ public class LocalTeamspeakClientSocket
             setTransformation(new InitPacketTransformation());
             setState(ClientConnectionState.CONNECTING);
 
-            if (firstReplyTimeout >= timeout) waitForState(ClientConnectionState.CONNECTED, timeout);
+            if (firstReplyTimeout >= timeout) waitForHandshake(timeout);
             else awaitConnection(timeout, firstReplyTimeout);
         } catch (TimeoutException e) {
             lastConnectUnanswered = !initialReplyReceived;
@@ -430,14 +440,19 @@ public class LocalTeamspeakClientSocket
                     + " state=" + getState() + progress);
             failure.initCause(e);
             setState(ClientConnectionState.DISCONNECTED);
-
+            if (rejection != null) throw rejection;
             throw failure;
         } catch (Throwable e) {
             lastConnectUnanswered = !initialReplyReceived;
             setState(ClientConnectionState.DISCONNECTED);
-
+            if (rejection != null) throw rejection;
             throw new IOException("Problem establishing client connection", e);
         }
+    }
+
+    private void waitForHandshake(long timeout) throws IOException, InterruptedException, TimeoutException {
+        if (!waitForState(ClientConnectionState.CONNECTED, timeout, true))
+            throw new IOException("Transport closed during handshake");
     }
 
     private void awaitConnection(long timeout, long firstReplyTimeout)
@@ -446,13 +461,13 @@ public class LocalTeamspeakClientSocket
         while (getState() == ClientConnectionState.CONNECTING && !initialReplyReceived) {
             long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             if (elapsed >= firstReplyTimeout) throw new TimeoutException("timeout waiting for initial server response");
-            try { waitForState(ClientConnectionState.CONNECTED, Math.min(100L, firstReplyTimeout - elapsed)); }
+            try { waitForHandshake(Math.min(100L, firstReplyTimeout - elapsed)); }
             catch (TimeoutException pending) { /* Inspect only the initial-response deadline. */ }
         }
         if (getState() == ClientConnectionState.DISCONNECTED) throw new IOException("Transport closed during handshake");
         long remaining = timeout - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         if (remaining <= 0) throw new TimeoutException("timeout waiting for CONNECTED state");
-        waitForState(ClientConnectionState.CONNECTED, remaining);
+        waitForHandshake(remaining);
     }
 
     @Override
