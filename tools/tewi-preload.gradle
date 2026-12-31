@@ -1,0 +1,25 @@
+// Optional cache for two slow Maven Central artifacts on Tewi. No version overrides.
+// Only exact metadata and binaries previously verified on the host may be used.
+beforeSettings { settings ->
+    def root = new File(gradle.gradleUserHomeDir, 'tewi-preload')
+    def checksums = [
+        'org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.pom': '5f47acac9808ce09227323c51fb0d2301b1a985bfb8fb8eefdfd3c0dd9825a0c',
+        'org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.jar': '12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa',
+        'io/github/webrtc-sdk/android/150.7871.01/android-150.7871.01.pom': 'b740a6bec98f078892a70ee502404eb7b437feb0ef4a7fa74b4561ae25db553c',
+        'io/github/webrtc-sdk/android/150.7871.01/android-150.7871.01.aar': '0a1627b1a48c2bc17d9a40d62fc47bd45166f44a311e95917f147c402de379b0'
+    ]
+    if (!checksums.every { relative, hash ->
+        def file = new File(root, relative)
+        file.isFile() && java.security.MessageDigest.getInstance('SHA-256')
+            .digest(file.bytes).encodeHex().toString() == hash
+    }) return
+    settings.dependencyResolutionManagement.repositories.maven {
+        name = 'TewiVerifiedFiles'
+        url = root.toURI()
+        metadataSources { mavenPom() }
+        content {
+            includeVersion('org.bouncycastle', 'bcprov-jdk18on', '1.87')
+            includeVersion('io.github.webrtc-sdk', 'android', '150.7871.01')
+        }
+    }
+}

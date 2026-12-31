@@ -15,7 +15,7 @@ foreach ($name in 'ANDROID_HOME','ANDROID_USER_HOME','GRADLE_USER_HOME','TS3X_CI
 }
 function Invoke-TewiGradle {
     param([string[]]$Tasks)
-    $flags = @('--console=plain','--max-workers=6','--continue')
+    $flags = @('-I','tools/tewi-preload.gradle','--console=plain','--max-workers=6','--continue')
     if ($Offline) { $flags += '--offline' }
     & .\gradlew.bat @flags @Tasks
     if ($LASTEXITCODE -ne 0) { throw "Gradle failed ($LASTEXITCODE) $Tasks" }
