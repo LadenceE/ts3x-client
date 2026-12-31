@@ -969,10 +969,9 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            if (backend.connected) {
-                runCatching { VoiceSessionService.start(context) }
-                    .onFailure { Log.w("TS3X_VOICE_SERVICE", "Foreground session promotion failed", it) }
-            }
+            if (!backend.connected) return@rememberLauncherForActivityResult
+            runCatching { VoiceSessionService.start(context) }
+                .onFailure { Log.w("TS3X_VOICE_SERVICE", "Foreground session promotion failed", it) }
             if (backend.isInputMuted()) {
 
                 status = "Microphone is muted"
@@ -1840,6 +1839,8 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                 if (result.getOrThrow()) "Microphone muted" else "Connected"
             } else if (backend.isStreamMicrophoneReserved()) {
                 context.getString(R.string.stream_mic_locked)
+            } else if (backend.isInputMuted()) {
+                "已在本机静音，服务器未确认"
             } else {
                 "Could not change microphone state"
             }
@@ -1874,6 +1875,23 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
         backend.stopPushToTalk()
         pttPressed = false
 
+    }
+
+    fun retryMicrophone() {
+        if (!backend.connected || backend.isInputMuted()) return
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED) {
+            // Works even when Android no longer shows the permission dialog.
+            runCatching {
+                context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.packageName, null)))
+            }.onFailure { microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        } else if (backend.audioInputMode() == AudioInputMode.ALWAYS_ON) {
+            scope.launch {
+                val result = withContext(Dispatchers.IO) { backend.startAlwaysOn() }
+                if (result.isFailure) status = "无法启动录音，请检查麦克风权限或占用情况"
+            }
+        }
     }
 
 
@@ -2074,6 +2092,7 @@ fun TeamSpeakApp(incomingIntentState: State<IncomingInviteDelivery?>) {
                 screenShareActive = screenState.publishing || screenState.starting,
                 screenShareSupported = screenState.supported, onScreenShare = screenShareAction,
                 onOpenSettings = { settingsGeneration++; showSettings = true },
+                onRetryMicrophone = ::retryMicrophone,
                 onToggleMute = ::toggleMicrophoneMute, onPttPress = ::beginPtt, onPttRelease = ::endPtt
             )
         }
@@ -4502,9 +4521,9 @@ private fun SettingsDialog(
                 item {
                     Text(
                         if (audioMode == AudioInputMode.PTT) {
-                            "Push-to-Talk opens the microphone only while Talk is held."
+                            "按住 PTT 说话，松开即停止录音。"
                         } else {
-                            "AlwaysOn keeps capture active and transmits only above the selected threshold."
+                            "语音激活会持续监听麦克风，达到音量阈值时开始发送语音。"
                         },
                         color = TextSecondary,
                         style = MaterialTheme.typography.bodySmall
@@ -5061,8 +5080,8 @@ private fun AudioInputModePicker(
             ) {
                 Text(
                     when (mode) {
-                        AudioInputMode.PTT -> "Push-to-Talk"
-                        AudioInputMode.ALWAYS_ON -> "AlwaysOn"
+                        AudioInputMode.PTT -> "按键说话 (PTT)"
+                        AudioInputMode.ALWAYS_ON -> "语音激活"
                     }
                 )
             }
@@ -5082,15 +5101,26 @@ private fun LiveAudioDock(
     screenShareSupported: Boolean,
     onScreenShare: () -> Unit,
     onOpenSettings: () -> Unit,
+    onRetryMicrophone: () -> Unit,
     onToggleMute: () -> Unit,
     onPttPress: () -> Unit,
     onPttRelease: () -> Unit
 ) {
     var stats by remember(backend) { mutableStateOf(backend.audioStats()) }
     var levels by remember(mode) { mutableStateOf(List(28) { 0f }) }
+    val context = LocalContext.current
+    fun hasPermission() = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    var permissionGranted by remember(context) { mutableStateOf(hasPermission()) }
     LaunchedEffect(backend, mode) {
+        var nextPermissionCheck = 0L
         while (true) {
             stats = backend.audioStats()
+            val now = SystemClock.elapsedRealtime()
+            if (now >= nextPermissionCheck) {
+                permissionGranted = hasPermission()
+                nextPermissionCheck = now + 1_000L
+            }
             if (mode == AudioInputMode.ALWAYS_ON) {
                 levels = levels.drop(1) + if (stats.inputMuted) 0f else stats.micLevel.coerceIn(0f, 1f)
             }
@@ -5099,7 +5129,7 @@ private fun LiveAudioDock(
     }
     AudioDock(mode, stats, pttPressed, stats.inputMuted, levels, threshold, nickname,
         ownAvatarPath, screenShareActive, screenShareSupported, onScreenShare,
-        onOpenSettings, onToggleMute, onPttPress, onPttRelease)
+        onOpenSettings, permissionGranted, onRetryMicrophone, onToggleMute, onPttPress, onPttRelease)
 }
 
 @Composable
@@ -5116,6 +5146,8 @@ private fun AudioDock(
     screenShareSupported: Boolean,
     onScreenShare: () -> Unit,
     onOpenSettings: () -> Unit,
+    permissionGranted: Boolean,
+    onRetryMicrophone: () -> Unit,
     onToggleMute: () -> Unit,
     onPttPress: () -> Unit,
     onPttRelease: () -> Unit
@@ -5123,6 +5155,8 @@ private fun AudioDock(
     val mutedRed = Color(0xFFDA6672)
     val pttPress by rememberUpdatedState(onPttPress)
     val pttRelease by rememberUpdatedState(onPttRelease)
+    val retryCapture = mode == AudioInputMode.ALWAYS_ON && !audioStats.captureActive
+    val onAir = pttPressed && audioStats.captureActive && !audioStats.captureFailed
     Surface(
         color = Color.Transparent,
         tonalElevation = 0.dp
@@ -5168,10 +5202,14 @@ private fun AudioDock(
                 )
                 Text(
                     when {
-                        micMuted -> "Microphone muted"
-                        mode == AudioInputMode.PTT && pttPressed -> "Transmitting"
-                        mode == AudioInputMode.PTT -> "Push to talk"
-                        else -> "Voice activated"
+                        !audioStats.attached -> "音频不可用，请重连"
+                        micMuted -> "已静音"
+                        !permissionGranted -> "无录音权限，只能听"
+                        audioStats.captureFailed -> if (mode == AudioInputMode.PTT) "录音失败，再按 PTT" else "录音失败"
+                        retryCapture -> "麦克风未启动"
+                        mode == AudioInputMode.PTT && onAir -> "正在说话"
+                        mode == AudioInputMode.PTT -> "按住说话"
+                        else -> "语音激活"
                     },
                     color = Color(0xFFABB0B9),
                     style = MaterialTheme.typography.labelSmall,
@@ -5186,11 +5224,15 @@ private fun AudioDock(
                     tint = if (micMuted) mutedRed else DockIcon
                 )
             }
-            if (mode == AudioInputMode.PTT) {
+            if (audioStats.attached && !micMuted && (!permissionGranted || retryCapture)) {
+                TextButton(onClick = onRetryMicrophone) {
+                    Text(if (permissionGranted) "重试" else "去授权")
+                }
+            } else if (mode == AudioInputMode.PTT) {
                 Box(
                     modifier = Modifier.size(width = 66.dp, height = 36.dp)
                         .clip(RoundedCornerShape(9.dp))
-                        .background(if (pttPressed) GreenAccent else DockControlSurface)
+                        .background(if (onAir) GreenAccent else DockControlSurface)
                         .pointerInput(micMuted) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = true)
@@ -5206,8 +5248,8 @@ private fun AudioDock(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        if (pttPressed) "ON AIR" else "PTT",
-                        color = if (pttPressed) DarkGreen else Color(0xFFEDF0F2),
+                        if (onAir) "ON AIR" else "PTT",
+                        color = if (onAir) DarkGreen else Color(0xFFEDF0F2),
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.labelMedium
                     )

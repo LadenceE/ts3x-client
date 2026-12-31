@@ -428,12 +428,6 @@ class Ts3jBackend(
             // Initial channellist/client-enter-view packets arrive during connect().
             installEventListener(socket)
 
-            if (enableAudio) {
-                audioEngine.attach(socket).onFailure {
-                    recordEvent("AUDIO attach warning: ${it.message}")
-                }
-            }
-
             phase("identity.begin")
             status = "Loading TeamSpeak identity…"
             val entry = identities.forConnection(identityUid)
@@ -512,6 +506,13 @@ class Ts3jBackend(
 
             phase("handshake.end")
             check(transportConnected(socket)) { "TeamSpeak transport disconnected during handshake" }
+            // Never buffer samples during DNS, endpoint retries or authentication.
+            // ts3j starts a fresh microphone timer when installed on a connected socket.
+            if (enableAudio) {
+                audioEngine.attach(socket).onFailure {
+                    recordEvent("AUDIO attach warning: ${it.message}")
+                }
+            }
             selfAwayState = false
             selfAwayMessage = ""
             ownClientId = invokeNoArgNumber(socket, "getClientId")?.toInt() ?: -1
@@ -683,6 +684,8 @@ class Ts3jBackend(
         if (screenSharingDelegate.isInitialized()) screenSharing.connectionEnded()
         ConnectionDiagnostics.event("session.disconnect.request", "connected=$connected transport=${socketTransportState()}")
         connected = false
+        // Silence immediately, before waiting for the server to acknowledge the leave.
+        audioEngine.detach()
         fileTransfersRef.getAndSet(null)?.close()
         clientLookupRef.getAndSet(null)?.close()
         val socket = socketRef.get() ?: run {
@@ -707,7 +710,6 @@ class Ts3jBackend(
                 }
             }, 1_500L)
         }
-        audioEngine.detach()
         openChatKey = null
 
         socketRef.compareAndSet(socket, null)
@@ -1310,7 +1312,7 @@ class Ts3jBackend(
                 message.contains("not connected", ignoreCase = true) ||
                 message.contains("disconnected", ignoreCase = true)
             ) {
-                markConnectionLost("Connection lost")
+                markConnectionLost("Connection lost", socket)
             }
 
             throw root
@@ -1855,10 +1857,7 @@ class Ts3jBackend(
         return setInputMuted(lease.wasMuted)
     }
 
-    /**
-     * Keep local capture and server-visible mute transactional. If the server
-     * rejects the change, restore the previously confirmed state.
-     */
+    /** A failed network update must never re-open the microphone. */
     @Synchronized
     fun setInputMuted(muted: Boolean): Result<Boolean> {
         if (!muted && streamMicrophoneLease != null)
@@ -1871,16 +1870,14 @@ class Ts3jBackend(
         }
 
         return runCatching {
-            // Apply locally first. Muting immediately releases AudioRecord;
-            // unmuting immediately allows the next PTT burst to create it again.
-            audioEngine.setInputMuted(muted)
-
-            val socket = socketRef.get()
-            if (socket != null && connected) {
-                executeClientUpdateExact(
-                    socket,
-                    mapOf("client_input_muted" to if (muted) "1" else "0")
-                )
+            updateMicrophoneMute(muted, audioEngine::setInputMuted) {
+                val socket = socketRef.get()
+                if (socket != null && connected) {
+                    executeClientUpdateExact(
+                        socket,
+                        mapOf("client_input_muted" to if (muted) "1" else "0")
+                    )
+                }
             }
 
             if (ownClientId >= 0) {
@@ -1893,16 +1890,7 @@ class Ts3jBackend(
 
             muted
         }.onFailure { error ->
-            // Keep local capture state consistent with the last confirmed state.
-            audioEngine.setInputMuted(previous)
-
-            if (ownClientId >= 0) {
-                clientCache.computeIfPresent(ownClientId) { _, client ->
-                    client.copy(inputMuted = previous)
-                }
-            }
-
-            status = "Mute error: ${rootMessage(error)}"
+            status = "Local microphone muted. Server update failed: ${rootMessage(error)}"
             recordEvent(status)
             Log.e(TAG, status, rootThrowable(error))
         }
@@ -3393,6 +3381,7 @@ class Ts3jBackend(
     }
 
     private fun installEventListener(socket: Any) {
+        val sessionDisconnectNotice = disconnectNotice
         val addListener = socket.javaClass.methods.firstOrNull { method ->
             method.name == "addListener" &&
                 method.parameterTypes.size == 1 &&
@@ -3411,8 +3400,15 @@ class Ts3jBackend(
                 "equals" -> proxy === args?.firstOrNull()
                 else -> {
                     if (socketRef.get() === socket && !args.isNullOrEmpty() && args[0] != null) {
-                        runCatching {
-                            handleEvent(method.name, args[0], socket)
+                        runCatching<Unit> {
+                            if (method.name.equals("onDisconnected", ignoreCase = true)) {
+                                // Manual disconnect waits with the session lock held. Notify
+                                // it before taking that lock to clean up an unsolicited leave.
+                                sessionDisconnectNotice.countDown()
+                                if (connected) markConnectionLost("Disconnected by server", socket)
+                            } else {
+                                handleEvent(method.name, args[0], socket)
+                            }
                         }.onFailure {
                             recordEvent(
                                 "${method.name}: handler warning: ${rootMessage(it)}"
@@ -3551,17 +3547,6 @@ class Ts3jBackend(
         if (applyGroupMembershipEvent(combined, raw)) return
 
         when {
-            callbackName.equals("onDisconnected", ignoreCase = true) -> {
-                sessionTasks.stop()
-                connected = false
-                if (screenSharingDelegate.isInitialized()) screenSharing.connectionEnded()
-                fileTransfersRef.getAndSet(null)?.close()
-                clientLookupRef.getAndSet(null)?.close()
-                currentChannelId = null
-                status = "Disconnected by server"
-                disconnectNotice.countDown()
-            }
-
             "client" in combined -> {
                 processClientEvent(combined, raw)
                 if (screenSharingDelegate.isInitialized() && ("clientmov" in combined ||

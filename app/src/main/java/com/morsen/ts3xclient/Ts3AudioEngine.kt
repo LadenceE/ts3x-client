@@ -35,6 +35,7 @@ data class AudioStats(
     val attached: Boolean,
     val transmitting: Boolean,
     val captureActive: Boolean,
+    val captureFailed: Boolean,
     val inputMode: AudioInputMode,
     val inputMuted: Boolean,
     val playbackMuted: Boolean,
@@ -114,6 +115,9 @@ class Ts3AudioEngine(
 
     @Volatile
     private var lastError: String? = null
+
+    @Volatile
+    private var captureFailed = false
 
     @Volatile
     private var captureThread: Thread? = null
@@ -268,17 +272,16 @@ class Ts3AudioEngine(
         refreshRoute = null
     }
 
-    private val encoder: OpusEncoder = OpusEncoder(
-        SAMPLE_RATE,
-        TX_CHANNELS,
-        OpusApplication.OPUS_APPLICATION_VOIP
-    ).also { opus: OpusEncoder ->
-        opus.setBitrate(TX_BITRATE)
-        opus.setComplexity(5)
-        opus.setUseVBR(true)
-        opus.setSignalType(OpusSignal.OPUS_SIGNAL_VOICE)
-        opus.setUseInbandFEC(true)
-        opus.setPacketLossPercent(10)
+    // Construct the encoder on the capture thread, away from Application startup.
+    private val encoder by lazy {
+        OpusEncoder(SAMPLE_RATE, TX_CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
+            setBitrate(TX_BITRATE)
+            setComplexity(5)
+            setUseVBR(true)
+            setSignalType(OpusSignal.OPUS_SIGNAL_VOICE)
+            setUseInbandFEC(true)
+            setPacketLossPercent(10)
+        }
     }
 
     @Synchronized
@@ -299,6 +302,7 @@ class Ts3AudioEngine(
         applyCommunicationRoute()
         startRouteMonitoring()
         lastError = null
+        captureFailed = false
 
         if (inputMode == AudioInputMode.ALWAYS_ON) {
             alwaysOnRequested.set(true)
@@ -306,7 +310,8 @@ class Ts3AudioEngine(
                 ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED && !inputMuted
             ) {
-                startAlwaysOn().getOrThrow()
+                // A recording failure must leave playback attached for listen-only use.
+                startAlwaysOn()
             }
         }
 
@@ -341,8 +346,10 @@ class Ts3AudioEngine(
             ownsAudioMode = false
             awaitMicrophoneRelease()
             runCatching { releaseCommunicationRoute() }
-            runCatching { audioManager.mode = AudioManager.MODE_NORMAL }
-            logRoute("released", "mode=${audioManager.mode}")
+            runCatching {
+                audioManager.mode = AudioManager.MODE_NORMAL
+                logRoute("released", "mode=${audioManager.mode}")
+            }
         }
     }
 
@@ -367,6 +374,7 @@ class Ts3AudioEngine(
         transmitting.set(false)
         captureActive.set(false)
         lastError = rootMessage(it)
+        captureFailed = true
         Log.e(TAG, "PTT start failed: ${rootMessage(it)}", rootThrowable(it))
     }
 
@@ -396,6 +404,7 @@ class Ts3AudioEngine(
         captureActive.set(false)
         transmitting.set(false)
         lastError = rootMessage(it)
+        captureFailed = true
         Log.e(TAG, "AlwaysOn start failed: ${rootMessage(it)}", rootThrowable(it))
     }
 
@@ -417,7 +426,10 @@ class Ts3AudioEngine(
         threshold: Float
     ): Result<Unit> = runCatching {
         val normalized = threshold.coerceIn(0.005f, 0.50f)
-        if (inputMode != mode) stopCapture(keepAlwaysOnRequest = false)
+        if (inputMode != mode) {
+            stopCapture(keepAlwaysOnRequest = false)
+            captureFailed = false
+        }
 
         inputMode = mode
         voiceActivationThreshold = normalized
@@ -450,6 +462,7 @@ class Ts3AudioEngine(
     }
 
     private fun startCaptureThread(mode: AudioInputMode) {
+        captureFailed = false
         val thread = Thread(
             { captureLoop(mode) },
             if (mode == AudioInputMode.ALWAYS_ON) "TS3-VoiceActivation" else "TS3-Microphone"
@@ -602,6 +615,7 @@ class Ts3AudioEngine(
         attached = attached.get(),
         transmitting = transmitting.get(),
         captureActive = captureActive.get(),
+        captureFailed = captureFailed,
         inputMode = inputMode,
         inputMuted = inputMuted,
         playbackMuted = playbackMuted,
@@ -639,15 +653,9 @@ class Ts3AudioEngine(
                 "isMuted" -> false
 
                 "isReady" -> {
-                    val calls = micReadyCalls.incrementAndGet()
-                    val ready = !inputMuted &&
+                    micReadyCalls.incrementAndGet()
+                    instance === microphoneProxy && attached.get() && !inputMuted &&
                         (transmitting.get() || outgoingPackets.isNotEmpty())
-
-                    if (calls <= 5L || calls % 250L == 0L) {
-
-                    }
-
-                    ready
                 }
 
                 "getCodec" -> {
@@ -664,20 +672,15 @@ class Ts3AudioEngine(
                     )
                 }
 
-                "provide" -> {
-                    val calls = micProvideCalls.incrementAndGet()
-                    val packet = outgoingPackets.poll() ?: ByteArray(0)
-
-                    if (packet.isNotEmpty()) {
-                        val tx = txPackets.incrementAndGet()
-                        if (tx <= 5L || tx % 100L == 0L) {
-
-                        }
-                    } else if (calls <= 5L || calls % 250L == 0L) {
-
+                "provide" -> synchronized(this) {
+                    // A previous socket's timer may still wake after a fast reconnect.
+                    if (instance !== microphoneProxy || !attached.get() || inputMuted) ByteArray(0)
+                    else {
+                        micProvideCalls.incrementAndGet()
+                        val packet = outgoingPackets.poll() ?: ByteArray(0)
+                        if (packet.isNotEmpty()) txPackets.incrementAndGet()
+                        packet
                     }
-
-                    packet
                 }
 
                 else -> defaultReturn(method.returnType)
@@ -726,7 +729,8 @@ class Ts3AudioEngine(
 
                 "accept" -> {
                     val packet = args?.firstOrNull()
-                    if (packet != null) {
+                    val activeProxy = if (whisper) whisperHandlerProxy else voiceHandlerProxy
+                    if (packet != null && instance === activeProxy) {
                         handleIncoming(packet, whisper)
                     }
                     null
@@ -812,7 +816,7 @@ class Ts3AudioEngine(
 
             val pcm = ShortArray(FRAME_SAMPLES)
             val encoded = ByteArray(MAX_OPUS_PACKET)
-            var lastVoiceAt = 0L
+            val voiceGate = VoiceActivationGate()
             var voiceOpen = false
             if (!captureActive.get() || selectedRoute != route || Thread.currentThread().isInterrupted) return
             recorder.startRecording()
@@ -829,7 +833,7 @@ class Ts3AudioEngine(
                     var offset = 0
                     while (offset < FRAME_SAMPLES && captureActive.get() && selectedRoute == route && !Thread.currentThread().isInterrupted) {
                         val read = recorder.read(pcm, offset, FRAME_SAMPLES - offset, AudioRecord.READ_BLOCKING)
-                        if (read < 0) error("AudioRecord.read failed: $read")
+                        if (read <= 0) error("AudioRecord.read failed: $read")
                         offset += read
                     }
                     if (offset != FRAME_SAMPLES || selectedRoute != route || !captureActive.get()) break
@@ -848,11 +852,9 @@ class Ts3AudioEngine(
                     updateMicLevel(pcm)
                     val shouldSend = when (mode) {
                         AudioInputMode.PTT -> true
-                        AudioInputMode.ALWAYS_ON -> {
-                            val now = System.currentTimeMillis()
-                            if (micLevel >= voiceActivationThreshold) lastVoiceAt = now
-                            lastVoiceAt > 0L && now - lastVoiceAt <= VOX_HANGOVER_MS
-                        }
+                        AudioInputMode.ALWAYS_ON -> voiceGate.shouldSend(
+                            micLevel, voiceActivationThreshold, android.os.SystemClock.elapsedRealtime()
+                        )
                     }
 
                     val activeVoice = shouldSend && !inputMuted
@@ -879,8 +881,11 @@ class Ts3AudioEngine(
                 }
             } finally { recording.removeOnRoutingChangedListener(routingListener) }
         } catch (t: Throwable) {
-            lastError = rootMessage(t)
-            Log.e(TAG, "Capture loop failed: ${rootMessage(t)}", rootThrowable(t))
+            if (captureActive.get() && selectedRoute == route) {
+                lastError = rootMessage(t)
+                captureFailed = true
+                Log.e(TAG, "Capture loop failed: ${rootMessage(t)}", rootThrowable(t))
+            }
         } finally {
             runCatching {
                 if (recorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder?.stop()
@@ -1457,6 +1462,5 @@ class Ts3AudioEngine(
         private const val MAX_OPUS_PACKET = 1275
         private const val MAX_DECODE_SAMPLES = 5760 // 120 ms @ 48 kHz
         private const val MAX_TX_QUEUE = 12
-        private const val VOX_HANGOVER_MS = 420L
     }
 }

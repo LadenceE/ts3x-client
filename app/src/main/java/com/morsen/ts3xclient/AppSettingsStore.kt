@@ -10,7 +10,12 @@ enum class ProxyMode {
 
 enum class AudioInputMode {
     PTT,
-    ALWAYS_ON
+    ALWAYS_ON;
+
+    companion object {
+        internal fun fromPreference(value: String?): AudioInputMode =
+            entries.firstOrNull { it.name == value } ?: ALWAYS_ON
+    }
 }
 
 data class AudioProcessingSettings(
@@ -93,12 +98,7 @@ class AppSettingsStore(context: Context) {
     }
 
     fun audioInputMode(): AudioInputMode =
-        runCatching {
-            AudioInputMode.valueOf(
-                prefs.getString(KEY_AUDIO_INPUT_MODE, AudioInputMode.PTT.name)
-                    ?: AudioInputMode.PTT.name
-            )
-        }.getOrDefault(AudioInputMode.PTT)
+        AudioInputMode.fromPreference(runCatching { prefs.getString(KEY_AUDIO_INPUT_MODE, null) }.getOrNull())
 
     fun voiceActivationThreshold(): Float =
         prefs.getFloat(KEY_VOICE_THRESHOLD, DEFAULT_VOICE_THRESHOLD)
